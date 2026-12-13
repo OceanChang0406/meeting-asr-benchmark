@@ -108,29 +108,44 @@ def load_cohere_transformers_cuda(
     return processor, model, perf_counter() - started
 
 
-def _extract_transformers_words(raw_timestamps: Any) -> list[dict[str, Any]]:
-    """Normalize Transformers align_word_timestamps output into [{text, start, end}]."""
-    if isinstance(raw_timestamps, list) and raw_timestamps and isinstance(raw_timestamps[0], list):
-        items = raw_timestamps[0]
+def extract_transformers_words(raw_timestamps: Any) -> list[dict[str, Any]]:
+    """Normalize Cohere Transformers align_word_timestamps output into [{text, start, end}].
+
+    Supports the official Cohere format:
+      [{"chunks": [{"text": "...", "timestamp": (start_sec, end_sec)}, ...]}]
+    as well as flat [{"text"/"word": ..., "start": ..., "end": ...}] lists.
+    """
+    items: list[dict[str, Any]] = []
+    if isinstance(raw_timestamps, dict) and isinstance(raw_timestamps.get("chunks"), list):
+        items = raw_timestamps["chunks"]
     elif isinstance(raw_timestamps, list):
-        items = raw_timestamps
-    else:
-        items = []
+        for elem in raw_timestamps:
+            if isinstance(elem, dict) and isinstance(elem.get("chunks"), list):
+                items.extend(elem["chunks"])
+            elif isinstance(elem, list):
+                items.extend(x for x in elem if isinstance(x, dict))
+            elif isinstance(elem, dict):
+                items.append(elem)
 
     words: list[dict[str, Any]] = []
     for entry in items:
         if not isinstance(entry, dict):
             continue
-        start = entry.get("start")
-        end = entry.get("end")
-        text = str(entry.get("word") if "word" in entry else entry.get("text", ""))
+        text = str(entry.get("text") if "text" in entry else entry.get("word", ""))
+        ts = entry.get("timestamp")
+        if isinstance(ts, (tuple, list)) and len(ts) == 2:
+            start, end = ts[0], ts[1]
+        else:
+            start, end = entry.get("start"), entry.get("end")
         if start is None or end is None or not text:
             continue
+        start_f = float(start)
+        end_f = max(start_f, float(end))
         words.append(
             {
                 "text": text,
-                "start": round(float(start), 4),
-                "end": round(max(float(start), float(end)), 4),
+                "start": round(start_f, 4),
+                "end": round(end_f, 4),
             }
         )
     return words
@@ -158,12 +173,27 @@ def transcribe_cohere_transformers_cuda(
         outputs = model.generate(**inputs, return_alignment_logits=True)
 
     sequences = getattr(outputs, "sequences", outputs)
-    decoded = processor.decode(sequences, skip_special_tokens=True)
-    text = decoded[0] if isinstance(decoded, list) else str(decoded)
-    raw_timestamps = processor.align_word_timestamps(outputs, processor.tokenizer)
+    audio_chunk_index = inputs.get("audio_chunk_index")
+    decode_kwargs: dict[str, Any] = {"skip_special_tokens": True}
+    if audio_chunk_index is not None:
+        decode_kwargs["audio_chunk_index"] = audio_chunk_index
+
+    decoded = processor.decode(sequences, **decode_kwargs)
+    transcripts = decoded if isinstance(decoded, list) else [str(decoded)]
+    text = str(transcripts[0]) if transcripts else ""
+
+    align_kwargs: dict[str, Any] = {"language": language}
+    if audio_chunk_index is not None:
+        align_kwargs["audio_chunk_index"] = audio_chunk_index
+    raw_timestamps = processor.align_word_timestamps(
+        transcripts,
+        outputs.alignment_logits,
+        inputs["attention_mask"],
+        **align_kwargs,
+    )
     asr_seconds = perf_counter() - started
 
-    words = _extract_transformers_words(raw_timestamps)
+    words = extract_transformers_words(raw_timestamps)
     return {
         "text": text,
         "words": words,

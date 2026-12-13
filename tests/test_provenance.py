@@ -1,0 +1,164 @@
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts.export_deploy_bundle import export_deploy_bundle
+from src.eval.metrics import (
+    compute_cer,
+    compute_cpcer,
+    compute_der,
+    load_turns_from_benchmark_json,
+)
+from src.eval.provenance import (
+    BUNDLE_VERSION_FILE,
+    collect_provenance,
+    compute_config_sha256,
+    resolve_git_provenance,
+)
+
+
+class TestProvenanceAndCompatibility(unittest.TestCase):
+    def test_collect_provenance_in_git_repo_and_config_hash(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audio = Path(tmpdir) / "sample.wav"
+            audio.write_bytes(b"RIFFdemo")
+            expected_audio_sha = hashlib.sha256(b"RIFFdemo").hexdigest()
+
+            prov = collect_provenance(
+                repo_root=Path(__file__).resolve().parent.parent,
+                audio_path=audio,
+                effective_config={"b": 2, "a": 1},
+                model_revisions={"cohere": "rev1"},
+                device="coreml",
+            )
+            self.assertEqual(prov["audio_sha256"], expected_audio_sha)
+            self.assertEqual(
+                prov["config_sha256"],
+                compute_config_sha256({"a": 1, "b": 2}),
+            )
+            self.assertEqual(prov["effective_config"], {"a": 1, "b": 2})
+            self.assertEqual(prov["model_revisions"], {"cohere": "rev1"})
+            self.assertEqual(prov["device"], "coreml")
+            self.assertRegex(prov["git_commit"] or "", r"^[0-9a-f]{40}$")
+            self.assertIsInstance(prov["git_dirty"], bool)
+            self.assertIn("python", prov["runtime_versions"])
+            self.assertRegex(prov["benchmark_timestamp_utc"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+            # Ensure no secrets/tokens/personal paths leak into provenance
+            serialized = json.dumps(prov)
+            self.assertNotIn("hf_", serialized)
+            self.assertNotIn("/Users/", serialized)
+
+    def test_bundle_version_fallback_when_dot_git_absent(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_root = Path(tmpdir) / "ASR"
+            fake_root.mkdir()
+            # No .git and no bundle metadata -> None
+            commit, dirty = resolve_git_provenance(fake_root)
+            self.assertIsNone(commit)
+            self.assertIsNone(dirty)
+
+            # With embedded .bundle_version.json -> resolved cleanly
+            (fake_root / BUNDLE_VERSION_FILE).write_text(
+                json.dumps({"git_commit": "abc1234", "git_dirty": False}),
+                encoding="utf-8",
+            )
+            commit2, dirty2 = resolve_git_provenance(fake_root)
+            self.assertEqual(commit2, "abc1234")
+            self.assertFalse(dirty2)
+
+            # Even when extracted inside a parent Git repo, read bundle metadata rather than parent HEAD
+            parent_repo = Path(tmpdir) / "parent_git"
+            parent_repo.mkdir()
+            subprocess.run(["git", "init"], cwd=str(parent_repo), capture_output=True, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init"],
+                cwd=str(parent_repo),
+                capture_output=True,
+                check=True,
+            )
+            nested_bundle = parent_repo / "ASR"
+            nested_bundle.mkdir()
+            (nested_bundle / BUNDLE_VERSION_FILE).write_text(
+                json.dumps({"git_commit": "deadbeef1234", "git_dirty": True}),
+                encoding="utf-8",
+            )
+            commit3, dirty3 = resolve_git_provenance(nested_bundle)
+            self.assertEqual(commit3, "deadbeef1234")
+            self.assertTrue(dirty3)
+
+    def test_importing_provenance_does_not_import_numpy_or_scipy(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        code = (
+            "import sys; import src.eval.provenance; "
+            "assert 'numpy' not in sys.modules and 'scipy' not in sys.modules"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env={**os.environ, "PYTHONPATH": str(repo_root)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_export_deploy_bundle_embeds_bundle_version_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_tgz = Path(tmpdir) / "bundle.tar.gz"
+            export_deploy_bundle(out_tgz, repo_root=Path(__file__).resolve().parent.parent)
+            with tarfile.open(out_tgz, "r:gz") as tf:
+                names = tf.getnames()
+                self.assertIn(f"ASR/{BUNDLE_VERSION_FILE}", names)
+                member = tf.extractfile(f"ASR/{BUNDLE_VERSION_FILE}")
+                assert member is not None
+                meta = json.loads(member.read().decode("utf-8"))
+                self.assertIn("git_commit", meta)
+                self.assertIn("exported_at_utc", meta)
+
+    def test_legacy_prediction_json_without_provenance_remains_scorable(self):
+        gt = {
+            "turns": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "你好世界"}]
+        }
+        legacy_pred = {
+            "backend": "cohere-2b-senko",
+            "turns": [{"start": 0.0, "end": 1.0, "speaker": "S1", "text": "你好世界"}],
+            "segments": [{"start": 0.0, "end": 1.0, "speaker": "S1", "text": "你好世界"}],
+        }
+        ref_turns = load_turns_from_benchmark_json(gt)
+        hyp_turns = load_turns_from_benchmark_json(legacy_pred)
+        self.assertEqual(compute_cer("你好世界", hyp_turns[0]["text"])["cer"], 0.0)
+        self.assertEqual(compute_cpcer(ref_turns, hyp_turns)["cpcer"], 0.0)
+        self.assertEqual(compute_der(ref_turns, hyp_turns)["der"], 0.0)
+
+    def test_effective_config_is_copied_and_null_revision_allowed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audio = Path(tmpdir) / "sample.wav"
+            audio.write_bytes(b"RIFFdemo")
+            cfg = {"backend": "cohere-2b-vllm-senko", "senko_mer_cos": 0.81}
+            prov = collect_provenance(
+                repo_root=Path(__file__).resolve().parent.parent,
+                audio_path=audio,
+                effective_config=cfg,
+                model_revisions={"CohereLabs/cohere-transcribe-2.0-vllm": None},
+                device="cuda",
+            )
+            cfg["backend"] = "mutated"
+            self.assertEqual(prov["effective_config"]["backend"], "cohere-2b-vllm-senko")
+            self.assertEqual(
+                prov["config_sha256"],
+                compute_config_sha256(prov["effective_config"]),
+            )
+            self.assertEqual(
+                prov["model_revisions"],
+                {"CohereLabs/cohere-transcribe-2.0-vllm": None},
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

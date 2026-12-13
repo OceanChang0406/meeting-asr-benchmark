@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.eval.provenance import collect_provenance
 from src.pipeline.fast import (
     MODELS,
     run_cohere_cuda_senko,
@@ -266,6 +267,30 @@ def main(argv: list[str] | None = None) -> None:
     # Note: on Linux ru_maxrss is in KiB while macOS reports bytes; expose raw + normalized platform note.
     raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     peak_rss_bytes = raw_rss * 1024 if sys.platform.startswith("linux") else raw_rss
+    device_hint = (
+        result.get("senko_device_used")
+        or result.get("pyannote_device_used")
+        or result.get("overlap_device_used")
+        or ("mlx" if safe_package_version("mlx-audio") and args.backend in {"vibevoice", "cohere-nano-senko", "cohere-2b-senko", "cohere-2b-pyannote", "hybrid-cohere-vibevoice"} else None)
+    )
+    effective_config = {
+        "backend": args.backend,
+        "transcript_mode": result.get("transcript_mode", args.transcript_mode),
+        "senko_segments": args.senko_segments,
+        "senko_mer_cos": result.get("senko_mer_cos", args.senko_mer_cos),
+        "vllm_model": args.vllm_model,
+        "offset": args.offset,
+        "senko_device": args.senko_device,
+        "pyannote_mode": args.pyannote_mode,
+        "pyannote_device": args.pyannote_device,
+        "overlap_min_sec": args.overlap_min_sec,
+        "fallback_pad_sec": args.fallback_pad_sec,
+        "fallback_merge_gap": args.fallback_merge_gap,
+        "min_window_overlap_sec": args.min_window_overlap_sec,
+        "max_window_seconds": args.max_window_seconds,
+        "max_fallback_ratio": args.max_fallback_ratio,
+        "allow_online": bool(args.allow_online),
+    }
 
     result.update(
         backend=args.backend,
@@ -275,6 +300,13 @@ def main(argv: list[str] | None = None) -> None:
         rtf=result["processing_seconds"] / duration,
         peak_process_rss_bytes=peak_rss_bytes,
         mlx_audio_version=safe_package_version("mlx-audio"),
+        provenance=collect_provenance(
+            repo_root=REPO_ROOT,
+            audio_path=args.audio,
+            effective_config=effective_config,
+            model_revisions=result.get("models"),
+            device=device_hint,
+        ),
     )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)

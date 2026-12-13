@@ -6,6 +6,8 @@
 |---|---|---|
 | **M1** | Apple Silicon MLX/CoreML baselines, CJK alignment patch, pause-aware aligner, experimental hybrid PoC | **Completed (Offline Verified)** |
 | **M2** | `CER` / `cpCER` / interval-intersection `DER` scorer, local HTML GT reviewer, hallucination guardrails, fallback adoption telemetry | **Completed (Offline Verified)** |
-| **M3 (Current)** | Modular `src/` backends & pipelines, YAML configs, Linux platform dependency separation, reproducible `AISHELL-4` suite & `smoke_45s` M4 baseline, 62 unit tests | **Completed (Offline + `smoke_45s` M4)** |
-| **M4 (Planned)** | Docker / Colab L4 / GPUTW deployment tooling, `gpu_benchmark.py` persistent warm loop & ASR-only/E2E concurrency telemetry, provenance metadata | Planned |
-| **Future (Unverified)** | Live NVIDIA L4 / RTX 3090 / RTX 5090 hardware benchmarks, VibeVoice CUDA NF4/BF16, Hybrid CUDA pipeline | Awaiting GPU hardware runs |
+| **M3** | Modular `src/` backends & pipelines, YAML configs, Linux dependency separation, `AISHELL-4` suite & `smoke_45s` M4 baseline | **Completed (Offline + `smoke_45s` M4)** |
+| **M4 (Current)** | CUDA Transformers / vLLM clients, Docker / Colab L4 / GPUTW scripts, persistent warm harness, concurrency telemetry, provenance & bundle hygiene, 89 tests | **Completed (Offline & Mock Verified; GPU Hardware Pending)** |
+| **Next Hardware Runs** | Colab L4 `AISHELL-4` Fast Mode baselines (`smoke_45s`, `short_4m`, `overlap_3m`); GPUTW `RTX 3090` `vLLM` `1/4/8/16` concurrency sweep; live `docker build` | **Awaiting GPU / Docker Host** |
+| **P2 (Planned)** | Native `VibeVoice-ASR` CUDA (`BF16` / selective `NF4`), `Hybrid` CUDA pipeline, multi-worker diarization scaling if telemetry shows `diar_lock` bottleneck | Planned after Fast Mode GPU baselines |
+| **Licensing** | [Apache License 2.0](../LICENSE) for first-party code | Complete |

@@ -1,4 +1,4 @@
-name: CI (Milestone 3 Modular Linux Tests)
+name: CI (Milestone 4 Linux Tests & Bundle Check)
 
 on:
   push:
@@ -15,15 +15,20 @@ jobs:
         run: |
           uv lock --check
           uv sync --frozen
-      - name: Run unit tests (repo root and /tmp)
+      - name: Run unit & mock tests (repo root and /tmp)
         run: |
           root="$(git rev-parse --show-toplevel)"
           "$root/.venv/bin/python" -B -m unittest discover -s tests -v
           (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
-      - name: Syntax, CLI help, and git whitespace checks
+      - name: Syntax, CLI help, CUDA shell, and deploy checks
         run: |
-          .venv/bin/python -m py_compile scripts/*.py src/**/*.py tests/*.py
-          for script in scripts/benchmark.py scripts/score.py scripts/build_gt_reviewer.py scripts/prepare_aishell4.py; do
+          .venv/bin/python -m py_compile scripts/*.py deploy/cuda/check_env.py deploy/cuda/write_provenance.py src/**/*.py tests/*.py
+          for script in scripts/benchmark.py scripts/gpu_benchmark.py scripts/export_deploy_bundle.py scripts/score.py scripts/build_gt_reviewer.py scripts/prepare_aishell4.py deploy/cuda/check_env.py deploy/cuda/write_provenance.py; do
             .venv/bin/python "$script" --help >/dev/null
           done
+          for sh_script in deploy/cuda/run_gputw_benchmark.sh deploy/cuda/start_vllm_cohere.sh; do
+            bash -n "$sh_script"
+          done
+          .venv/bin/python deploy/cuda/check_env.py --out /tmp/env_check.json
+          .venv/bin/python scripts/export_deploy_bundle.py --out /tmp/ci_deploy_bundle.tar.gz
           git diff --check

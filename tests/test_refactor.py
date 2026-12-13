@@ -27,7 +27,7 @@ class TestRefactorIsolationAndConfig(unittest.TestCase):
         code = (
             "import sys; "
             "import src.pipeline.fast, src.pipeline.hybrid, src.asr.cohere_vllm, "
-            "src.diarization.senko_runner, scripts.benchmark; "
+            "src.diarization.senko_runner, scripts.benchmark, scripts.gpu_benchmark, deploy.cuda.check_env; "
             "assert 'mlx' not in sys.modules and 'mlx.core' not in sys.modules"
         )
         proc = subprocess.run(

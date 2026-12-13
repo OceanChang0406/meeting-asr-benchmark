@@ -1,29 +1,30 @@
-# Architecture Design (Milestone 3: Modular Backends & AISHELL-4)
+# Architecture Design (Milestone 4: Cross-Platform + CUDA Deployment)
 
 [Back to README](../README.md) · [繁體中文版](../README.zh-TW.md)
 
-## Modular Package Architecture
+## System Architecture
 
-Milestone 3 decouples inference engines, diarizers, pipelines, and evaluation utilities so Apple Silicon MLX modules and NVIDIA CUDA/vLLM adapters share a uniform aligned transcript schema without importing platform-specific libraries at import time.
+The repository cleanly separates speech recognition adapters, diarization engines, word-to-turn alignment, experimental overlap routing, evaluation metrics, provenance capture, and CUDA/GPUTW orchestration.
 
-## Package Map
+```text
+src/
+├── asr/          # cohere_patch.py, cohere_mlx.py, vibevoice_mlx.py, cohere_vllm.py
+├── diarization/  # senko_runner.py, pyannote_runner.py
+├── alignment/    # aligner.py
+├── routing/      # overlap_detector.py, hybrid_router.py
+├── pipeline/     # fast.py, hybrid.py
+└── eval/         # metrics.py, aishell4.py, provenance.py
+deploy/cuda/      # Dockerfile, check_env.py, colab_l4_benchmark.ipynb, start_vllm_cohere.sh, run_gputw_benchmark.sh
+scripts/          # benchmark.py, gpu_benchmark.py, export_deploy_bundle.py, prepare_aishell4.py, build_gt_reviewer.py, score.py
+```
 
-- `src/asr/`:
-  - `cohere_patch.py`: CJK UTF-8 byte-fallback reassembly & CTC `linear_fallback_align()`
-  - `cohere_mlx.py` / `vibevoice_mlx.py`: lazy-imported Apple Silicon MLX loaders & inference
-  - `cohere_vllm.py`: Transformers CUDA loader (`load_cohere_transformers_cuda()`), official `chunks[].timestamp` normalizer (`extract_transformers_words()`), and OpenAI `/v1/audio/transcriptions` HTTP client (`transcribe_cohere_vllm_http()`)
-- `src/diarization/`:
-  - `senko_runner.py`: platform-aware Senko device resolution (`auto` -> `coreml` on macOS, `cuda` on Linux when available, else `cpu`) & `mer_cos` clustering runner
-  - `pyannote_runner.py`: `pyannote/speaker-diarization-community-1` runner with `exclusive`/`standard` turns and `mps -> cpu` fallback
-- `src/alignment/aligner.py`: word-to-turn voting, tight-gap pause snapping, `>= 1.5s` turn splitting, and micro-island smoothing
-- `src/routing/`:
-  - `overlap_detector.py`: pyannote segmentation overlap detection & `enforce_fallback_budget()`
-  - `hybrid_router.py`: window slicing, `CAM++` speaker mapping, hallucination guards, & `summarize_fallback_windows()`
-- `src/pipeline/`:
-  - `fast.py`: unified Fast Path pipelines (`run_cohere_senko`, `run_cohere_cuda_senko`, `run_cohere_vllm_senko`, `run_cohere_pyannote`, `run_vibevoice`)
-  - `hybrid.py`: experimental `run_hybrid_cohere_vibevoice()` pipeline
-- `src/eval/`:
-  - `metrics.py`: `CER`, `cpCER`, interval-intersection `DER`, boundary-straddling checks, and word-level slicing across MLX/CUDA/vLLM backends
-  - `aishell4.py`: Praat TextGrid (long/short) & RTTM parsers, inline tag cleanup (`<sil>`, `<%>`), utterance normalization, and time-window cropping
-- `configs/`: `m4_default.yaml` and `cuda_default.yaml` loaded with strict YAML key/type/choice validation (`validate_yaml_defaults()`) overridden by explicit CLI flags
-- `scripts/`: `benchmark.py`, `prepare_aishell4.py`, `build_gt_reviewer.py`, `score.py`
+## Milestone 4 Additions
+
+- **`deploy/cuda/check_env.py`**: Inspects Torch CUDA availability, compute capability (including `sm_120` Blackwell compatibility checks), VRAM, `nvidia-smi`, package versions, and `HF_HOME` readiness. Supports `--require-cuda` to fail fast while always writing diagnostic JSON first.
+- **`deploy/cuda/Dockerfile` & `.dockerignore`**: Builds Python 3.12 + `[cuda]` runtime image via `uv sync --frozen --extra cuda --no-dev` plus PEP 508 `senko[nvidia] @ git+...`. Excludes `.git/`, `.agent/`, `.venv/`, real `.env*`, and `data/*` while preserving `.env.example`, `manifest.json`, and optional `.bundle_version.json` / `GIT_COMMIT` provenance.
+- **`scripts/export_deploy_bundle.py`**: Intersects Git-tracked paths (`git ls-files -z`) with an audited public allowlist, rejects symlinks (including symlinked parent directories), strips `uid/gid/uname/gname` from tar headers, and embeds `.bundle_version.json` (`git_commit`, `git_dirty`, `exported_at_utc`). Fails closed outside Git repositories.
+- **`scripts/gpu_benchmark.py`**:
+  - `PersistentBenchmarkRunner`: loads model + diarizer once (`cold_start`), executes `--warmup-runs`, then reuses resident instances across `--measure-runs`.
+  - `run_concurrency_sweep()`: benchmarks `asr-only` (`diarization_workers=0`) vs `end-to-end` (`diarization_workers=1`, `diarization_serialized=True`) using HTTP requests to a local/remote vLLM server, reporting 7 per-stage timing distributions (`min/mean/p50/p95/p99/max`), `error_samples`, and throughput/cost per audio hour.
+  - `GpuTelemetryMonitor`: polls `nvidia-smi` at configurable intervals for `gpu_util_*` and `vram_used_*`.
+- **`src/eval/provenance.py`**: Resolves Git commit/dirty status only when `git rev-parse --show-toplevel == repo_root` (falling back to `.bundle_version.json` when extracted inside another directory), computes `audio_sha256` and `config_sha256`, and records package versions and device hints without leaking environment secrets.
