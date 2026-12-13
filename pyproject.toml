@@ -1,0 +1,14 @@
+[project]
+license = "Apache-2.0"
+name = "asr-benchmark"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "huggingface-hub[hf-xet]==2.7.0",
+    "mlx-audio==0.6.10",
+    "pyannote-audio>=4.0",
+    "senko==0.2.2",
+]
+
+[tool.uv]
+prerelease = "allow"

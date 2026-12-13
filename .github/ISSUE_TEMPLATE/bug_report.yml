@@ -1,0 +1,30 @@
+name: Bug Report
+description: Report a bug in ASR inference, speaker alignment, routing, or tests.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do **not** attach private meeting recordings, confidential transcripts, `.env` files, or access tokens.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Clear description of what failed and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Command
+      description: Paste the exact command using synthetic or public data.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, `uv` version, commit SHA, and hardware (Apple Silicon / GPU).
+    validations:
+      required: true

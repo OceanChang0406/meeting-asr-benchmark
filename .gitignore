@@ -1,0 +1,12 @@
+.venv/
+.venv-*/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+.env
+.env.*
+!.env.example
+/data/audio/internal/
+/data/ground_truth/internal/
+/data/results/internal/
