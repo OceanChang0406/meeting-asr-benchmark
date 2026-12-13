@@ -5,9 +5,19 @@ version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "huggingface-hub[hf-xet]==2.7.0",
-    "mlx-audio==0.6.10",
+    "mlx-audio==0.6.10; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "numpy>=1.26",
     "pyannote-audio>=4.0",
-    "senko==0.2.2",
+    "pyyaml>=6.0",
+    "requests>=2.31",
+    "senko==0.2.2; sys_platform == 'darwin'",
+    "soundfile>=0.12",
+]
+
+[project.optional-dependencies]
+cuda = [
+    "accelerate>=1.0",
+    "bitsandbytes>=0.48.1",
 ]
 
 [tool.uv]

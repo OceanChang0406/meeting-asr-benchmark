@@ -440,6 +440,16 @@ def _slice_mixed_segments(
     return sliced_turns
 
 
+_WORD_LEVEL_BACKENDS = {
+    "cohere-nano-senko",
+    "cohere-2b-senko",
+    "cohere-2b-pyannote",
+    "cohere-2b-cuda-senko",
+    "cohere-nano-cuda-senko",
+    "cohere-2b-vllm-senko",
+}
+
+
 def find_boundary_straddling_turns(
     data: dict[str, Any] | list[dict[str, Any]],
     *,
@@ -454,7 +464,7 @@ def find_boundary_straddling_turns(
         candidates = data
     else:
         backend = str(data.get("backend", ""))
-        if backend in {"cohere-nano-senko", "cohere-2b-senko", "cohere-2b-pyannote"} and "segments" in data:
+        if backend in _WORD_LEVEL_BACKENDS and "segments" in data:
             return []
         if backend == "hybrid-cohere-vibevoice" and "segments" in data:
             candidates = [s for s in data["segments"] if s.get("source") == "vibevoice"]
@@ -507,7 +517,7 @@ def _extract_turns(
         backend = str(data.get("backend", ""))
         word_segments = (
             data.get("segments")
-            if backend in {"cohere-nano-senko", "cohere-2b-senko", "cohere-2b-pyannote", "hybrid-cohere-vibevoice"}
+            if (backend in _WORD_LEVEL_BACKENDS or backend == "hybrid-cohere-vibevoice")
             and "segments" in data
             else None
         )

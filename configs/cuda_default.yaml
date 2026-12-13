@@ -1,0 +1,9 @@
+# Default NVIDIA CUDA / GPUTW / Colab benchmark settings
+transcript_mode: clean
+senko_segments: merged
+senko_mer_cos: 0.81
+senko_device: cuda
+pyannote_device: cuda
+vllm_url: http://127.0.0.1:8000
+vllm_model: cohere
+allow_online: true

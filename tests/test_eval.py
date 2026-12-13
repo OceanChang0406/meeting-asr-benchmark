@@ -541,6 +541,23 @@ class TestEvalMetrics(unittest.TestCase):
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("--window-start must be < --window-end", bad.stderr)
 
+    def test_cuda_and_vllm_backends_use_word_level_window_slicing(self):
+        for backend in ("cohere-2b-cuda-senko", "cohere-nano-cuda-senko", "cohere-2b-vllm-senko"):
+            data = {
+                "backend": backend,
+                "turns": [{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_00", "text": "前詞後詞"}],
+                "segments": [
+                    {"start": 0.5, "end": 1.5, "speaker": "SPEAKER_00", "text": "前詞", "source": "cohere"},
+                    {"start": 6.0, "end": 7.0, "speaker": "SPEAKER_00", "text": "後詞", "source": "cohere"},
+                ],
+            }
+            self.assertEqual(
+                find_boundary_straddling_turns(data, window_start=4.0, window_end=8.0),
+                [],
+            )
+            sliced = load_turns_from_benchmark_json(data, window_start=4.0, window_end=8.0)
+            self.assertEqual([(t["start"], t["end"], t["text"]) for t in sliced], [(2.0, 3.0, "後詞")])
+
 
 if __name__ == "__main__":
     unittest.main()

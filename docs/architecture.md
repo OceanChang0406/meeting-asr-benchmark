@@ -1,21 +1,29 @@
-# Architecture Design (Milestone 2: Evaluation & Hybrid Safeguards)
+# Architecture Design (Milestone 3: Modular Backends & AISHELL-4)
 
 [Back to README](../README.md) · [繁體中文版](../README.zh-TW.md)
 
-## Pipeline & Evaluation Architecture
+## Modular Package Architecture
 
-Milestone 2 extends the Apple Silicon baseline with standardized speaker-attributed scoring (`src/eval/metrics.py`), interactive browser-free local review HTML generation (`scripts/build_gt_reviewer.py`), and production guardrails for the experimental hybrid router (`src/routing/hybrid_router.py`).
+Milestone 3 decouples inference engines, diarizers, pipelines, and evaluation utilities so Apple Silicon MLX modules and NVIDIA CUDA/vLLM adapters share a uniform aligned transcript schema without importing platform-specific libraries at import time.
 
-## New & Updated Components
+## Package Map
 
-- **`src/eval/metrics.py`**:
-  - `compute_cer()` & `compute_cpcer()`: NFKC + punctuation-normalized Levenshtein character error rate and speaker-permutation-invariant `cpCER` using optimal Linear Sum Assignment (`scipy.optimize.linear_sum_assignment`).
-  - `compute_der()`: Diarization Error Rate supporting configurable forgiveness `--collar` (`0.25s` and strict `0.0s`) via overlapping event decomposition (`missed`, `false_alarm`, `confusion`).
-  - **Word-level vs. interval window slicing**: `cohere-*` and `hybrid-*` slice words precisely within `[window_start, window_end]`; `load_diarization_turns_from_benchmark_json()` intersects raw intervals against `[window_start, window_end]` after filtering `None` timestamps, decoupling `DER` fairness from turn-level text boundaries.
-- **`src/routing/hybrid_router.py`**:
-  - `detect_vibevoice_hallucination()`: rejects Slow Path overrides whose output rate exceeds `14 chars/s` (`len >= 20`) or exhibits repetitive 3-gram collapse (`len >= 30`, unique 3-gram ratio `< 0.35`).
-  - `summarize_fallback_windows()`: computes `fallback_acceptance_rate`, `effective_fallback_ratio`, `discarded_fallback_seconds`, and reverts reasons (`empty`, `single_speaker`, `hallucination_*`).
-- **`scripts/benchmark.py`**:
-  - Separates `fast_path_char_retention_ratio` from `hybrid_vs_fast_char_ratio`.
-- **`scripts/score.py` & `scripts/build_gt_reviewer.py`**:
-  - CLI validation for `--collar >= 0` and `--window-start < --window-end`; JSON + Markdown scoring table output and standalone single-file HTML annotation tool that exports window-relative GT JSON while applying `playback_offset = window_start` for full recordings (or `0s` with `--audio-is-cropped`).
+- `src/asr/`:
+  - `cohere_patch.py`: CJK UTF-8 byte-fallback reassembly & CTC `linear_fallback_align()`
+  - `cohere_mlx.py` / `vibevoice_mlx.py`: lazy-imported Apple Silicon MLX loaders & inference
+  - `cohere_vllm.py`: Transformers CUDA loader (`load_cohere_transformers_cuda()`), official `chunks[].timestamp` normalizer (`extract_transformers_words()`), and OpenAI `/v1/audio/transcriptions` HTTP client (`transcribe_cohere_vllm_http()`)
+- `src/diarization/`:
+  - `senko_runner.py`: platform-aware Senko device resolution (`auto` -> `coreml` on macOS, `cuda` on Linux when available, else `cpu`) & `mer_cos` clustering runner
+  - `pyannote_runner.py`: `pyannote/speaker-diarization-community-1` runner with `exclusive`/`standard` turns and `mps -> cpu` fallback
+- `src/alignment/aligner.py`: word-to-turn voting, tight-gap pause snapping, `>= 1.5s` turn splitting, and micro-island smoothing
+- `src/routing/`:
+  - `overlap_detector.py`: pyannote segmentation overlap detection & `enforce_fallback_budget()`
+  - `hybrid_router.py`: window slicing, `CAM++` speaker mapping, hallucination guards, & `summarize_fallback_windows()`
+- `src/pipeline/`:
+  - `fast.py`: unified Fast Path pipelines (`run_cohere_senko`, `run_cohere_cuda_senko`, `run_cohere_vllm_senko`, `run_cohere_pyannote`, `run_vibevoice`)
+  - `hybrid.py`: experimental `run_hybrid_cohere_vibevoice()` pipeline
+- `src/eval/`:
+  - `metrics.py`: `CER`, `cpCER`, interval-intersection `DER`, boundary-straddling checks, and word-level slicing across MLX/CUDA/vLLM backends
+  - `aishell4.py`: Praat TextGrid (long/short) & RTTM parsers, inline tag cleanup (`<sil>`, `<%>`), utterance normalization, and time-window cropping
+- `configs/`: `m4_default.yaml` and `cuda_default.yaml` loaded with strict YAML key/type/choice validation (`validate_yaml_defaults()`) overridden by explicit CLI flags
+- `scripts/`: `benchmark.py`, `prepare_aishell4.py`, `build_gt_reviewer.py`, `score.py`

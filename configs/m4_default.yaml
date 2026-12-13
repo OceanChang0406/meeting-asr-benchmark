@@ -1,0 +1,13 @@
+# Default M4 Apple Silicon benchmark settings
+transcript_mode: clean
+senko_segments: merged
+senko_mer_cos: 0.81
+senko_device: coreml
+pyannote_device: auto
+overlap_min_sec: 0.5
+fallback_pad_sec: 3.0
+fallback_merge_gap: 4.0
+min_window_overlap_sec: 1.0
+max_window_seconds: 60.0
+max_fallback_ratio: 0.25
+allow_online: false

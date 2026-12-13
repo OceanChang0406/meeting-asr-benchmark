@@ -1,0 +1,125 @@
+{
+  "dataset": "AISHELL/AISHELL-4",
+  "source_urls": {
+    "huggingface": "https://huggingface.co/datasets/AISHELL/AISHELL-4",
+    "openslr": "https://www.openslr.org/111/"
+  },
+  "license": "Apache-2.0 (HF) / CC BY-SA 4.0 (OpenSLR 111)",
+  "audio_format": "16 kHz mono 16-bit PCM WAV",
+  "channel": 0,
+  "test_sessions_scanned": 20,
+  "slices": [
+    {
+      "slice_name": "smoke_45s",
+      "purpose": "smoke_test",
+      "synthetic_concat": false,
+      "session_ids": [
+        "L_R004S01C01"
+      ],
+      "source_flac": "test/wav/L_R004S01C01.flac",
+      "source_flac_sha256": "3c41b70079fb3220e3e8de4bb5dd1c1c54c33978a7d40d58a00332285dbef613",
+      "channel": 0,
+      "window_start": 0.0,
+      "window_end": 45.0,
+      "audio_seconds": 45.0,
+      "speaker_count": 7,
+      "overlap_seconds": 0.397,
+      "overlap_ratio": 0.0088,
+      "wav_relpath": "data/public/aishell4/audio/smoke_45s.wav",
+      "wav_sha256": "31ad6776a2167d5bbd31bc2968d121c62af42e846c07974aa7a199281e5e7ace",
+      "gt_relpath": "data/public/aishell4/gt/smoke_45s_gt.json",
+      "gt_sha256": "268e17aa7a28daadba39783dd51779144009095871a179b0084a8ff63c8c629a"
+    },
+    {
+      "slice_name": "short_4m",
+      "purpose": "short_ab_accuracy",
+      "synthetic_concat": false,
+      "session_ids": [
+        "L_R004S01C01"
+      ],
+      "source_flac": "test/wav/L_R004S01C01.flac",
+      "source_flac_sha256": "3c41b70079fb3220e3e8de4bb5dd1c1c54c33978a7d40d58a00332285dbef613",
+      "channel": 0,
+      "window_start": 0.0,
+      "window_end": 240.0,
+      "audio_seconds": 240.0,
+      "speaker_count": 7,
+      "overlap_seconds": 2.225,
+      "overlap_ratio": 0.0093,
+      "wav_relpath": "data/public/aishell4/audio/short_4m.wav",
+      "wav_sha256": "030561aa0093026d9b5993a152b0c38b3d3d32c629bbde35f1bc480d798c532e",
+      "gt_relpath": "data/public/aishell4/gt/short_4m_gt.json",
+      "gt_sha256": "04e8a10ba1b6d27b8563dd33bcae08bb5e8545a1071a4a9773d6a9aef5599d5a"
+    },
+    {
+      "slice_name": "overlap_3m",
+      "purpose": "multi_speaker_overlap_accuracy",
+      "synthetic_concat": false,
+      "session_ids": [
+        "S_R003S04C01"
+      ],
+      "source_flac": "test/wav/S_R003S04C01.flac",
+      "source_flac_sha256": "14bfc817867ca9c6226b8650cdd25ef1833a6afd9bbc7f1b769f243acfeeae91",
+      "channel": 0,
+      "window_start": 915.0,
+      "window_end": 1095.0,
+      "audio_seconds": 180.0,
+      "speaker_count": 5,
+      "overlap_seconds": 50.879,
+      "overlap_ratio": 0.2827,
+      "wav_relpath": "data/public/aishell4/audio/overlap_3m.wav",
+      "wav_sha256": "47ebefe341444e7006b4413b680ba362714766dc24038baff42459937cbff36f",
+      "gt_relpath": "data/public/aishell4/gt/overlap_3m_gt.json",
+      "gt_sha256": "b9a09ad2a063e4a4537c92628e600b2aeb322b542dabded2c269758211aa7ae1"
+    },
+    {
+      "slice_name": "medium_25m",
+      "purpose": "medium_stability_and_throughput",
+      "synthetic_concat": false,
+      "session_ids": [
+        "L_R004S01C01"
+      ],
+      "source_flac": "test/wav/L_R004S01C01.flac",
+      "source_flac_sha256": "3c41b70079fb3220e3e8de4bb5dd1c1c54c33978a7d40d58a00332285dbef613",
+      "channel": 0,
+      "window_start": 0.0,
+      "window_end": 1500.0,
+      "audio_seconds": 1500.0,
+      "speaker_count": 7,
+      "overlap_seconds": 20.924,
+      "overlap_ratio": 0.0139,
+      "wav_relpath": "data/public/aishell4/audio/medium_25m.wav",
+      "wav_sha256": "d5af181fc13ccdf156d78f48d28089f89def57b178120d9c3f66341dfaf3dfd0",
+      "gt_relpath": "data/public/aishell4/gt/medium_25m_gt.json",
+      "gt_sha256": "cf76bdb60f32a91cc154b4c72a9b110245d9be427df19cc3125ac0ba00e8ad79"
+    },
+    {
+      "slice_name": "long_60m_synthetic",
+      "purpose": "stress_test_only",
+      "synthetic_concat": true,
+      "session_ids": [
+        "L_R004S01C01",
+        "S_R003S04C01"
+      ],
+      "source_flacs": [
+        "test/wav/L_R004S01C01.flac",
+        "test/wav/S_R003S04C01.flac"
+      ],
+      "source_flac_sha256": {
+        "L_R004S01C01": "3c41b70079fb3220e3e8de4bb5dd1c1c54c33978a7d40d58a00332285dbef613",
+        "S_R003S04C01": "14bfc817867ca9c6226b8650cdd25ef1833a6afd9bbc7f1b769f243acfeeae91"
+      },
+      "channel": 0,
+      "window_start": 0.0,
+      "window_end": 3600.0,
+      "audio_seconds": 3600.0,
+      "speaker_count": 12,
+      "overlap_seconds": 221.063,
+      "overlap_ratio": 0.0614,
+      "wav_relpath": "data/public/aishell4/audio/long_60m_synthetic.wav",
+      "wav_sha256": "596336bf96870f2a0b993017dba65d3eccfbf8e867941871285ca83744656971",
+      "gt_relpath": "data/public/aishell4/gt/long_60m_synthetic_gt.json",
+      "gt_sha256": "d0925332fcc399209b64c810b3b45d88c6dbd6b417a394c92237881d1b197f64"
+    }
+  ]
+}

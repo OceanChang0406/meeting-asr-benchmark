@@ -10,3 +10,7 @@ __pycache__/
 /data/audio/internal/
 /data/ground_truth/internal/
 /data/results/internal/
+/data/public/aishell4/raw/
+/data/public/aishell4/audio/
+/data/public/aishell4/gt/
+/data/public/aishell4/results/

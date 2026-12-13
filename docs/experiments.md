@@ -1,22 +1,21 @@
-# Experimental Design & Quality Safeguards (Milestone 2)
+# Experimental Design & AISHELL-4 Protocol (Milestone 3)
 
 [Back to README](../README.md) · [繁體中文版](../README.zh-TW.md)
 
-## 1. Hybrid Hallucination & Revert Guardrails
+## 1. Cross-Platform Dependency & Import Isolation
 
-Running an autoregressive 7B model (`VibeVoice-ASR`) on dense short windows can occasionally produce degenerate repetition loops or collapse an overlapped window into a single speaker. Milestone 2 enforces three safeguards before replacing Fast Path turns in any fallback window:
-1. **Non-empty check**: empty structured outputs revert to Fast Path (`empty`).
-2. **Multi-speaker check (`min_override_speakers=2`)**: single-speaker VibeVoice outputs inside an overlap window revert to Fast Path (`single_speaker`) so Fast Path multi-speaker turn boundaries are preserved.
-3. **Repetition hallucination detector (`detect_vibevoice_hallucination`)**: triggers on abnormal speech rate (`> 14 non-punct chars/sec` on windows with `>= 20` chars) or low unique 3-gram diversity (`< 0.35` on strings with `>= 30` chars).
+- `pyproject.toml` pins `mlx-audio==0.6.10` and `senko==0.2.2` behind `sys_platform == 'darwin'` environment markers so `uv sync` and Linux `[cuda]` environments resolve cleanly.
+- Fast/Hybrid pipelines and CLI entrypoints lazy-import `mlx` modules inside execution functions so Linux servers and unit tests import shared logic (`metrics.py`, `aligner.py`, `cohere_vllm.py`) without macOS packages installed.
 
-## 2. Adoption & Cost Accountability
+## 2. Strict YAML Configuration Precedence
 
-Because reverted fallback windows still consume wall-clock compute without improving final transcript quality, `summarize_fallback_windows()` tracks:
-- `fallback_acceptance_rate`: accepted windows divided by executed windows.
-- `effective_fallback_ratio`: audio duration actually replaced divided by total recording duration.
-- `discarded_fallback_seconds`: inference time spent on reverted Slow Path windows.
+`scripts/benchmark.py` resolves defaults in strict order:
+1. Built-in `argparse` defaults
+2. `--config path/to/config.yaml` validated against known `argparse` destinations, scalar types, and `choices` (`validate_yaml_defaults()`)
+3. Explicit command-line flags (highest precedence, including `BooleanOptionalAction` `--allow-online` / `--no-allow-online`)
 
-## 3. Evaluation Fairness Refinements (`metrics.py`)
+## 3. Reproducible AISHELL-4 Ground Truth Cleaning (`src/eval/aishell4.py`)
 
-- Word-level timestamps (`cohere-*`, `hybrid-*`) enable exact `[window_start, window_end]` slicing for both text and diarization turns.
-- When `vibevoice` turns straddle a window boundary, `find_boundary_straddling_turns()` emits an explicit warning for `CER`/`cpCER` interpretation while `DER` strictly slices every speaker turn interval against `[window_start, window_end]`.
+Public multi-channel far-field AISHELL-4 sessions contain Praat `.TextGrid` transcriptions and `.rttm` speaker segments:
+- `prepare_aishell4.py` extracts a single deterministic microphone array channel (`--channel 0`), downmixes to `16 kHz mono 16-bit PCM WAV`, records source FLAC SHA-256 digests plus cropped WAV/GT SHA-256 checksums into `data/public/aishell4/manifest.json`, and keeps synthetic concatenation (`long_60m_synthetic`) explicitly segregated as `stress_test_only`.
+- `clean_aishell4_text()` strips inline non-lexical tags (`<sil>`, `<%>`, `<~>`, `<*>`) while preserving spoken Chinese/English characters; no external simplified-to-traditional conversion is applied because `metrics.py` evaluates normalized characters verbatim against the TextGrid reference.
