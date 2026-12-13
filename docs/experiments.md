@@ -2,6 +2,45 @@
 
 [Back to README](../README.md) · [繁體中文版](../README.zh-TW.md)
 
+## Apple M4 evaluation
+
+The [15 reported runs](benchmarks.md) use [M4 defaults](../configs/m4_default.yaml) and the [AISHELL-4 manifest](../data/public/aishell4/manifest.json). Each invocation starts a new process. The CUDA warmup protocol below applies only to the GPU harness.
+
+| Component | Recorded configuration |
+|---|---|
+| MLX Audio | `0.6.10` |
+| Cohere 2B | `mlx-community/cohere-transcribe-2.0-6bit` @ `5084d9c8cb806833dbd92568fb333dfb12a4c49a`, clean |
+| Cohere Nano | `mlx-community/cohere-transcribe-2.0-nano-6bit` @ `bcfe9cf6e6e81ee292267957db51aca8709ed5f6`, clean |
+| VibeVoice | `mlx-community/VibeVoice-ASR-4bit` @ `a1a15cb6c7b70f76b588af7e12f6fab34d5ab654` |
+| Senko | `0.2.2`, CoreML, merged segments, `mer_cos=0.81` |
+| pyannote | `pyannote-audio==4.2.0`, community-1 on MPS. The recorded version identifies the package. The weight revision is unavailable. |
+| Hybrid | 2B + Senko, pyannote segmentation, VibeVoice reruns capped at 25% of input duration |
+
+After [environment and data preparation](../README.md), run this Bash block from the repository root with models cached locally. For initial downloads, obtain gated model access and add `--allow-online` to the benchmark command. Compare resolved model revisions with the table above before comparing runs. Keep the temporary directory local because it contains transcripts.
+
+```bash
+set -e
+out="$(mktemp -d)"
+echo "$out"
+data=data/public/aishell4
+for slice in smoke_45s short_4m overlap_3m medium_25m long_60m_synthetic; do
+  models=(cohere-2b-senko)
+  if [[ "$slice" != smoke_45s ]]; then
+    models+=(cohere-nano-senko)
+  fi
+  if [[ "$slice" == short_4m || "$slice" == overlap_3m ]]; then
+    models+=(cohere-2b-pyannote vibevoice hybrid-cohere-vibevoice)
+  fi
+  for model in "${models[@]}"; do
+    pred="$out/${slice}_${model}.json"
+    .venv/bin/python scripts/benchmark.py --config configs/m4_default.yaml \
+      "$model" "$data/audio/$slice.wav" "$pred"
+    .venv/bin/python scripts/score.py "$data/gt/${slice}_gt.json" "$pred" \
+      --collar 0.25 --out "$out/${slice}_${model}.score.json"
+  done
+done
+```
+
 ## 1. Separating Cold Model Load from Warm Inference
 
 `scripts/gpu_benchmark.py` isolates initialization from steady-state serving throughput:

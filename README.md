@@ -26,15 +26,15 @@ flowchart TD
 
 ## Capabilities & Verification Status
 
-> **Important Distinction**: Only Apple Silicon (`M4`) offline unit tests and the public `AISHELL-4` `smoke_45s` `cohere-2b-senko` run have real hardware measurements in this repository. **All NVIDIA CUDA, Colab L4, and vLLM backends are unit/mock-verified only and await live GPU hardware validation.** Live `docker build` has not yet been tested locally (no Docker daemon running), and CI workflows are pre-verified locally rather than on hosted GitHub Actions.
+> **Hardware coverage** — 15 measured runs across five AISHELL-4 slices on Apple M4. NVIDIA CUDA, Colab L4 and vLLM still await hardware validation.
 
 | Backend | Components | Implementation & Tests | Hardware Status |
 |---|---|---|---|
-| `vibevoice` | `mlx-community/VibeVoice-ASR-4bit` | Implemented & unit-tested *(59-min MLX limit)* | Apple Silicon MLX *(public AISHELL-4 run pending)* |
-| `cohere-nano-senko` | Cohere 2 Nano 6-bit MLX + Senko | Implemented & unit-tested | Apple Silicon MLX + CoreML |
-| `cohere-2b-senko` | Cohere 2B 6-bit MLX + Senko | Implemented & unit-tested | **Verified on Apple M4 (`AISHELL-4` `smoke_45s`)** |
-| `cohere-2b-pyannote` | Cohere 2B 6-bit MLX + pyannote | Implemented & unit-tested *(gated HF login)* | Apple Silicon MLX + MPS/CPU |
-| `hybrid-cohere-vibevoice` | `cohere-2b-senko` + pyannote + VibeVoice + CAM++ | **Experimental** *(hallucination & adoption guards)* | Experimental on Apple Silicon |
+| `vibevoice` | `mlx-community/VibeVoice-ASR-4bit` | Implemented & unit-tested *(59-min MLX limit)* | Measured on M4 (2 slices) |
+| `cohere-nano-senko` | Cohere 2 Nano 6-bit MLX + Senko | Implemented & unit-tested | Measured on M4 (4 slices) |
+| `cohere-2b-senko` | Cohere 2B 6-bit MLX + Senko | Implemented & unit-tested | Measured on M4 (5 slices) |
+| `cohere-2b-pyannote` | Cohere 2B 6-bit MLX + pyannote | Implemented & unit-tested *(gated HF login)* | Measured on M4 (2 slices) |
+| `hybrid-cohere-vibevoice` | `cohere-2b-senko` + pyannote + VibeVoice + CAM++ | **Experimental** *(hallucination & adoption guards)* | Measured on M4 (2 slices) |
 | `cohere-2b-cuda-senko` | `CohereLabs/cohere-transcribe-2.0` + Senko | Implemented & mock-tested *(warm loop + provenance)* | **Awaiting Colab L4 / NVIDIA GPU** |
 | `cohere-nano-cuda-senko` | `CohereLabs/cohere-transcribe-2.0-nano` + Senko | Implemented & mock-tested | **Awaiting Colab L4 / NVIDIA GPU** |
 | `cohere-2b-vllm-senko` | vLLM OpenAI HTTP + Senko | Client, launcher & concurrency mock-tested | **Awaiting GPU / vLLM Server** |
@@ -124,15 +124,25 @@ See [`deploy/cuda/README.md`](./deploy/cuda/README.md) for Colab L4 Notebook, `s
 
 ## Public Results & Limitations (`AISHELL-4`)
 
-Verified on Apple M4 (32 GB) with `cohere-2b-senko` (`mlx-community/cohere-transcribe-2.0-6bit` rev `5084d9c`, `clean` mode, `senko==0.2.2`, `mer_cos=0.81`) on `data/public/aishell4/audio/smoke_45s.wav` (`L_R004S01C01` channel `0`, `0.0–45.0s`, `7` reference speakers, `0.88%` overlap):
+On the 25-minute meeting, **2B reduced character error by 5.15 percentage points** compared with Nano and took about twice as long. Both returned six speaker labels against seven in the reference.
 
-| Slice (`45.0s`) | Spk (Ref/Hyp) | Processing / RTF | Peak MLX | CER (edits/ref) | cpCER | DER ±0.25s (Missed / FA / Conf) | DER 0s |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `smoke_45s` (`M4 Measured`) | `7 / 1` | `1.54s` / `0.0343` | `2.12 GiB` | `29.03%` (`54/186`) | `48.39%` (`90/186`) | `5.56%` (`0.76%` / `0.29%` / `4.51%`, denom `31.46s`) | `18.67%` (denom `37.76s`) |
+Apple M4 (32 GB), Cohere 6-bit + Senko. One run per configuration. Processing excludes setup. Lower error rates are better.
 
-**Disclosures & Limitations**:
-- In `smoke_45s` (far-field `7`-speaker meeting clip), Senko output `1` speaker (both raw and merged speaker counts were `1` vs. `7` reference speakers), raising speaker-attributed `cpCER` to `48.39%`. Remaining public slices (`short_4m`, `overlap_3m`, `medium_25m`, and synthetic `long_60m_synthetic` marked `stress_test_only`) plus all NVIDIA CUDA/Colab L4/vLLM measurements await hardware execution.
-- Private or proprietary recordings, transcripts, and internal statistics are intentionally withheld from this repository.
+| Slice | Model | Process s | Speakers ref/out | CER | cpCER | DER ±0.25 s |
+|---|---|---:|---:|---:|---:|---:|
+| `smoke_45s` | 2B | 1.54 | 7/1 | 29.03% | 48.39% | 5.56% |
+| `short_4m` | 2B | 8.11 | 7/3 | 14.98% | 17.31% | 2.95% |
+| `short_4m` | Nano | 3.34 | 7/3 | 19.94% | 21.15% | 3.15% |
+| `overlap_3m` | 2B | 6.60 | 5/3 | 32.28% | 38.31% | 21.60% |
+| `overlap_3m` | Nano | 2.99 | 5/3 | 30.61% | 35.06% | 21.37% |
+| `medium_25m` | 2B | 53.17 | 7/6 | 20.74% | 28.52% | 8.77% |
+| `medium_25m` | Nano | 25.87 | 7/6 | 25.89% | 32.77% | 8.59% |
+| `long_60m_synthetic` | 2B | 135.04 | 12/10 | 23.91% | 43.35% | 16.98% |
+| `long_60m_synthetic` | Nano | 61.31 | 12/10 | 23.05% | 41.87% | 16.99% |
+
+The 60-minute input joins two meetings for stress testing only. Several slices share source audio, so avoid pooling their accuracy scores.
+
+[All 15 results and limitations](./docs/benchmarks.md) include pyannote, VibeVoice and Hybrid. [Reproduce the runs](./docs/experiments.md) locally. The report publishes aggregate metrics only.
 
 ---
 

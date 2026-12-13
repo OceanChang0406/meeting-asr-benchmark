@@ -26,15 +26,15 @@ flowchart TD
 
 ## 功能與驗證狀態
 
-> **實測與規劃邊界說明**：目前僅 Apple Silicon（`M4`）離線單元測試與公開 `AISHELL-4` `smoke_45s` `cohere-2b-senko` 具備實體硬體實測結果。**所有 NVIDIA CUDA、Colab L4 與 vLLM 後端目前僅通過 Mock 與離線單元測試，尚待實機驗證。** 本地無運行中之 Docker daemon 故未執行 live `docker build`；CI 工作流程僅於本機預驗，尚未於遠端 GitHub Actions 觸發。
+> **實測範圍**　Apple M4 已完成 AISHELL-4 五個切片、共 15 組實測。NVIDIA CUDA、Colab L4 與 vLLM 仍待實機驗證。
 
 | 後端名稱 | 組成元件 | 實作與測試狀態 | 硬體實測狀態 |
 |---|---|---|---|
-| `vibevoice` | `mlx-community/VibeVoice-ASR-4bit` | 已實作並通過離線測試 *（MLX 上限 59 分鐘）* | Apple Silicon MLX *（公開 AISHELL-4 測試待跑）* |
-| `cohere-nano-senko` | Cohere 2 Nano 6-bit MLX + Senko | 已實作並通過離線測試 | Apple Silicon MLX + CoreML |
-| `cohere-2b-senko` | Cohere 2B 6-bit MLX + Senko | 已實作並通過離線測試 | **M4 已實測公開 `AISHELL-4` `smoke_45s`** |
-| `cohere-2b-pyannote` | Cohere 2B 6-bit MLX + pyannote | 已實作並通過離線測試 *（需 HF 授權）* | Apple Silicon MLX + MPS/CPU |
-| `hybrid-cohere-vibevoice` | `cohere-2b-senko` + pyannote + VibeVoice + CAM++ | **實驗性功能** *（含幻覺防護與採用率指標）* | Apple Silicon 實驗性 |
+| `vibevoice` | `mlx-community/VibeVoice-ASR-4bit` | 已實作並通過離線測試 *（MLX 上限 59 分鐘）* | M4 實測 2 個切片 |
+| `cohere-nano-senko` | Cohere 2 Nano 6-bit MLX + Senko | 已實作並通過離線測試 | M4 實測 4 個切片 |
+| `cohere-2b-senko` | Cohere 2B 6-bit MLX + Senko | 已實作並通過離線測試 | M4 實測 5 個切片 |
+| `cohere-2b-pyannote` | Cohere 2B 6-bit MLX + pyannote | 已實作並通過離線測試 *（需 HF 授權）* | M4 實測 2 個切片 |
+| `hybrid-cohere-vibevoice` | `cohere-2b-senko` + pyannote + VibeVoice + CAM++ | **實驗性功能** *（含幻覺防護與採用率指標）* | M4 實測 2 個切片 |
 | `cohere-2b-cuda-senko` | `CohereLabs/cohere-transcribe-2.0` + Senko | 已實作並通過 Mock 測試 *（常駐暖機 + 追溯）* | **待 Colab L4 / NVIDIA GPU 實測** |
 | `cohere-nano-cuda-senko` | `CohereLabs/cohere-transcribe-2.0-nano` + Senko | 已實作並通過 Mock 測試 | **待 Colab L4 / NVIDIA GPU 實測** |
 | `cohere-2b-vllm-senko` | vLLM OpenAI HTTP + Senko | 用戶端、啟動腳本與併發壓測已通過 Mock 測試 | **待 GPU / vLLM 伺服器實測** |
@@ -124,15 +124,25 @@ Colab L4 Notebook、`start_vllm_cohere.sh` 與 `run_gputw_benchmark.sh` 詳細�
 
 ## 公開測試實測與限制（`AISHELL-4`）
 
-於 Apple M4（32 GB）以 `cohere-2b-senko`（`mlx-community/cohere-transcribe-2.0-6bit` 版號 `5084d9c`、`clean` 模式、`senko==0.2.2`、`mer_cos=0.81`）實測公開 `data/public/aishell4/audio/smoke_45s.wav`（`L_R004S01C01` 通道 `0`、`0.0–45.0s`、參考講者數 `7`、重疊率 `0.88%`）：
+25 分鐘真實會議中，**2B 的字元錯誤率比 Nano 低 5.15 個百分點**，處理時間約為 Nano 的兩倍。兩者都輸出 6 個講者標籤，參考為 7 個。
 
-| 切片（`45.0s`） | 講者數 (Ref/Hyp) | 處理耗時 / `RTF` | MLX 峰值 | `CER`（編輯數/參考字數） | `cpCER` | `DER ±0.25s`（Missed / FA / Conf） | `DER 0s` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `smoke_45s`（M4 實測） | `7 / 1` | `1.54s` / `0.0343` | `2.12 GiB` | `29.03%` (`54/186`) | `48.39%` (`90/186`) | `5.56%` (`0.76%` / `0.29%` / `4.51%`, 分母 `31.46s`) | `18.67%` (分母 `37.76s`) |
+Apple M4（32 GB），Cohere 6-bit + Senko。每組執行一次，處理時間不含初始化。錯誤率越低越好。
 
-**限制與揭露**：
-- 此 45 秒遠距會議片段中，Senko 輸出 `1` 位講者（原始與合併後講者數皆為 `1`，參考為 `7` 位），故依講者歸屬計算的 `cpCER` 為 `48.39%`。其餘 4 組公開切片（`short_4m`、`overlap_3m`、`medium_25m` 與標記為 `stress_test_only` 之 `long_60m_synthetic`）以及所有 CUDA / Colab L4 / vLLM 數據皆尚待實機驗證。
-- 本公開候選歷史完全移除私人與內部錄音、逐字稿及未獲公開授權之統計數據。
+| 切片 | 模型 | 處理秒數 | 講者參考／輸出 | CER | cpCER | DER ±0.25 s |
+|---|---|---:|---:|---:|---:|---:|
+| `smoke_45s` | 2B | 1.54 | 7/1 | 29.03% | 48.39% | 5.56% |
+| `short_4m` | 2B | 8.11 | 7/3 | 14.98% | 17.31% | 2.95% |
+| `short_4m` | Nano | 3.34 | 7/3 | 19.94% | 21.15% | 3.15% |
+| `overlap_3m` | 2B | 6.60 | 5/3 | 32.28% | 38.31% | 21.60% |
+| `overlap_3m` | Nano | 2.99 | 5/3 | 30.61% | 35.06% | 21.37% |
+| `medium_25m` | 2B | 53.17 | 7/6 | 20.74% | 28.52% | 8.77% |
+| `medium_25m` | Nano | 25.87 | 7/6 | 25.89% | 32.77% | 8.59% |
+| `long_60m_synthetic` | 2B | 135.04 | 12/10 | 23.91% | 43.35% | 16.98% |
+| `long_60m_synthetic` | Nano | 61.31 | 12/10 | 23.05% | 41.87% | 16.99% |
+
+60 分鐘為兩場會議串接的壓力測試，僅用於觀察長音訊處理。部分切片共用音源，請勿合併計算平均準確率。
+
+[完整 15 組結果與限制](./docs/benchmarks.md) 包含 pyannote、VibeVoice 和 Hybrid。[重現步驟](./docs/experiments.md) 可在本機產生預測與評分。公開報告只列彙總數據。
 
 ---
 
