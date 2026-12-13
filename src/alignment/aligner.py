@@ -78,6 +78,7 @@ def align_words_to_turns(
     tight_gap: float = 0.06,
     island_max_duration: float = 0.4,
     island_max_words: int = 2,
+    turn_pause_split: float = 1.5,
 ) -> dict[str, Any]:
     """Align ASR word timestamps with speaker diarization turns and apply boundary smoothing."""
     aligned: list[dict[str, Any]] = []
@@ -150,7 +151,9 @@ def align_words_to_turns(
             cur_end = item["end"]
             cur_spk = item["speaker"]
             cur_tokens = [item["text"]]
-        elif item["speaker"] == cur_spk:
+        elif item["speaker"] == cur_spk and (
+            turn_pause_split <= 0.0 or (item["start"] - cur_end) < turn_pause_split
+        ):
             cur_end = item["end"]
             cur_tokens.append(item["text"])
         else:

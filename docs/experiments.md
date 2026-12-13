@@ -1,23 +1,22 @@
-# Experimental Design & Engineering Heuristics
+# Experimental Design & Quality Safeguards (Milestone 2)
 
 [Back to README](../README.md) · [繁體中文版](../README.zh-TW.md)
 
-## 1. CJK Word-Level Alignment Patch (`src/asr/cohere_patch.py`)
+## 1. Hybrid Hallucination & Revert Guardrails
 
-When running `mlx-audio` on Mandarin or mixed Chinese-English speech:
-- Subword byte-fallback tokens (`<0x..>`) must be buffered until complete UTF-8 sequences decode, avoiding character loss.
-- ASCII alphanumeric subwords are coalesced when followed by non-whitespace continuations so English acronyms keep coherent timestamps.
-- Long, fast utterances can trigger CTC alignment length mismatches (`ValueError` in `ctc_spans`); `apply_cohere_alignment_patch()` catches this and runs `linear_fallback_align()` so inference does not abort mid-recording while recording the chunk index in `alignment_fallback_chunks`.
+Running an autoregressive 7B model (`VibeVoice-ASR`) on dense short windows can occasionally produce degenerate repetition loops or collapse an overlapped window into a single speaker. Milestone 2 enforces three safeguards before replacing Fast Path turns in any fallback window:
+1. **Non-empty check**: empty structured outputs revert to Fast Path (`empty`).
+2. **Multi-speaker check (`min_override_speakers=2`)**: single-speaker VibeVoice outputs inside an overlap window revert to Fast Path (`single_speaker`) so Fast Path multi-speaker turn boundaries are preserved.
+3. **Repetition hallucination detector (`detect_vibevoice_hallucination`)**: triggers on abnormal speech rate (`> 14 non-punct chars/sec` on windows with `>= 20` chars) or low unique 3-gram diversity (`< 0.35` on strings with `>= 30` chars).
 
-## 2. Aligner Smoothing Heuristics (`src/alignment/aligner.py`)
+## 2. Adoption & Cost Accountability
 
-Raw word-vs-diarizer overlap checks suffer from two common failure modes:
-- **Boundary bleed**: A trailing word overlaps a tiny tail (`<= 0.06s`) of a speaker turn. Step 2 checks surrounding gaps and snaps short spillover across turns.
-- **Micro-island smoothing**: Short runs of up to `island_max_words = 2` words with total duration `<= island_max_duration` (`0.4s`) flanked by the same non-`None` speaker are smoothed into the surrounding speaker; there is no filler-word exemption in this implementation.
+Because reverted fallback windows still consume wall-clock compute without improving final transcript quality, `summarize_fallback_windows()` tracks:
+- `fallback_acceptance_rate`: accepted windows divided by executed windows.
+- `effective_fallback_ratio`: audio duration actually replaced divided by total recording duration.
+- `discarded_fallback_seconds`: inference time spent on reverted Slow Path windows.
 
-## 3. Overlap-Triggered Hybrid Routing (`src/routing/`)
+## 3. Evaluation Fairness Refinements (`metrics.py`)
 
-- **Conservative trigger**: Skip loading `VibeVoice-ASR` completely when `pyannote` segmentation finds zero qualifying overlap intervals (`>= overlap_min_sec`, default `0.5s`).
-- **Budget cap**: Sort candidate fallback windows by `overlap_seconds` descending, overlap ratio (`overlap_seconds / duration`) descending, and `start` time ascending (`src/routing/overlap_detector.py`), greedily select under `max_fallback_ratio` (`0.25` CLI default), and re-sort selected windows chronologically before splicing.
-- **Empty-output fallback (v1)**: `splice_hybrid_turns()` preserves Fast Path turns when a VibeVoice fallback window emits empty output; any non-empty mapped VibeVoice window overrides Fast Path turns in v1.
-- **Known limitations in v1**: Single-speaker override guarding (`min_override_speakers=2`), repetition hallucination detection, and separate Fast-vs-Hybrid adoption telemetry are deferred to Milestone 2.
+- Word-level timestamps (`cohere-*`, `hybrid-*`) enable exact `[window_start, window_end]` slicing for both text and diarization turns.
+- When `vibevoice` turns straddle a window boundary, `find_boundary_straddling_turns()` emits an explicit warning for `CER`/`cpCER` interpretation while `DER` strictly slices every speaker turn interval against `[window_start, window_end]`.

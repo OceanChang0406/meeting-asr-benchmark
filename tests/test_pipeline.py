@@ -29,9 +29,12 @@ from src.diarization.pyannote_runner import (
     run_pyannote_diarization,
 )
 from src.routing.hybrid_router import (
+    build_hybrid_segments,
     compute_vibevoice_max_tokens,
+    detect_vibevoice_hallucination,
     map_local_speakers_to_global,
     splice_hybrid_turns,
+    summarize_fallback_windows,
 )
 from src.routing.overlap_detector import build_fallback_windows, enforce_fallback_budget
 
@@ -147,7 +150,6 @@ class TestCoherePatch(unittest.TestCase):
             ):
                 apply_cohere_alignment_patch()
                 first_wrapped = fake_align_mod.WordAligner.align
-                # Second call must be a no-op because _PATCHED is True.
                 apply_cohere_alignment_patch()
                 self.assertIs(fake_align_mod.WordAligner.align, first_wrapped)
                 self.assertIs(fake_align_mod._group_word_pieces, group_word_pieces_fixed)
@@ -234,6 +236,19 @@ class TestAligner(unittest.TestCase):
         self.assertEqual(
             [w["speaker"] for w in res["words"]],
             ["SPEAKER_01", "SPEAKER_01", "SPEAKER_01", "SPEAKER_03", "SPEAKER_03", "SPEAKER_03"],
+        )
+
+    def test_long_pause_splits_same_speaker_turns(self):
+        turns = [{"start": 0.0, "end": 10.0, "speaker": "SPEAKER_01"}]
+        words = [
+            {"start": 0.5, "end": 1.0, "text": "第一句"},
+            {"start": 1.5, "end": 2.0, "text": "接續"},  # gap 0.5s < 1.5s -> same turn
+            {"start": 4.0, "end": 4.5, "text": "第二句"},  # gap 2.0s >= 1.5s -> split turn
+        ]
+        res = align_words_to_turns(words, turns, turn_pause_split=1.5)
+        self.assertEqual(
+            [(t["start"], t["end"], t["text"]) for t in res["turns"]],
+            [(0.5, 2.0, "第一句接續"), (4.0, 4.5, "第二句")],
         )
 
 
@@ -458,10 +473,107 @@ class TestHybridRouting(unittest.TestCase):
         self.assertEqual(
             [(t["speaker"], t["text"], t["source"]) for t in spliced],
             [
-                ("SPEAKER_01", "前保留一", "cohere"),
+                ("SPEAKER_01", "前", "cohere"),
+                ("SPEAKER_01", "保留一", "cohere"),
                 ("SPEAKER_02", "保留二", "cohere"),
             ],
         )
+
+    def test_splice_hybrid_turns_reverts_single_speaker_override(self):
+        fast_words = [
+            {"start": 5.0, "end": 5.8, "speaker": "SPEAKER_02", "text": "提問"},
+            {"start": 6.0, "end": 7.0, "speaker": "SPEAKER_01", "text": "回答"},
+        ]
+        windows = [
+            {
+                "start": 4.5,
+                "end": 7.5,
+                "mapped_turns": [
+                    {"start": 5.0, "end": 7.0, "speaker": "SPEAKER_01", "text": "錯併成單人"},
+                ],
+            }
+        ]
+        spliced = splice_hybrid_turns(fast_words, windows)
+        self.assertEqual(
+            [(t["speaker"], t["text"], t["source"]) for t in spliced],
+            [("SPEAKER_02", "提問", "cohere"), ("SPEAKER_01", "回答", "cohere")],
+        )
+
+    def test_detect_vibevoice_hallucination_catches_rate_and_repetition(self):
+        normal = [{"start": 0.0, "end": 5.0, "text": "請問這一台控制器支援幾種通訊協議"}]
+        self.assertIsNone(detect_vibevoice_hallucination(normal, 5.0))
+
+        fast_loop = [{"start": 0.0, "end": 5.0, "text": "對" * 100}]
+        self.assertEqual(detect_vibevoice_hallucination(fast_loop, 5.0), "excessive_char_rate")
+
+        slow_loop = [{"start": 0.0, "end": 10.0, "text": "那個，" * 25}]
+        self.assertEqual(detect_vibevoice_hallucination(slow_loop, 10.0), "repetition_hallucination")
+
+    def test_splice_hybrid_turns_reverts_hallucinated_window(self):
+        fast_words = [
+            {"start": 5.0, "end": 5.8, "speaker": "SPEAKER_02", "text": "提問"},
+            {"start": 6.0, "end": 7.0, "speaker": "SPEAKER_01", "text": "回答"},
+        ]
+        windows = [
+            {
+                "start": 4.5,
+                "end": 12.1,
+                "mapped_turns": [
+                    {"start": 5.0, "end": 6.0, "speaker": "SPEAKER_02", "text": "正常問句"},
+                    {"start": 6.0, "end": 12.0, "speaker": "SPEAKER_01", "text": "那個，" * 60},
+                ],
+            }
+        ]
+        spliced = splice_hybrid_turns(fast_words, windows)
+        self.assertEqual(
+            [(t["speaker"], t["text"], t["source"]) for t in spliced],
+            [("SPEAKER_02", "提問", "cohere"), ("SPEAKER_01", "回答", "cohere")],
+        )
+
+    def test_build_hybrid_segments_preserves_cohere_words_and_vibevoice_turns(self):
+        fast_words = [
+            {"start": 0.5, "end": 1.0, "speaker": "SPEAKER_01", "text": "前"},
+            {"start": 5.2, "end": 5.6, "speaker": "SPEAKER_01", "text": "覆蓋"},
+            {"start": 10.2, "end": 10.6, "speaker": "SPEAKER_01", "text": "後"},
+        ]
+        windows = [
+            {
+                "start": 5.0,
+                "end": 9.0,
+                "mapped_turns": [
+                    {"start": 5.1, "end": 6.5, "speaker": "SPEAKER_01", "text": "測試"},
+                    {"start": 6.6, "end": 8.0, "speaker": "SPEAKER_02", "text": "插話"},
+                ],
+            }
+        ]
+        segs = build_hybrid_segments(fast_words, windows)
+        self.assertEqual(
+            [(s["speaker"], s["text"], s["source"]) for s in segs],
+            [
+                ("SPEAKER_01", "前", "cohere"),
+                ("SPEAKER_01", "測試", "vibevoice"),
+                ("SPEAKER_02", "插話", "vibevoice"),
+                ("SPEAKER_01", "後", "cohere"),
+            ],
+        )
+
+    def test_summarize_fallback_windows_metrics(self):
+        windows = [
+            {"duration": 20.0, "vibevoice_seconds": 15.0, "reverted_to_fast_path": False},
+            {"duration": 10.0, "vibevoice_seconds": 3.5, "reverted_to_fast_path": True},
+            {"duration": 10.0, "vibevoice_seconds": 2.5, "reverted_to_fast_path": True},
+        ]
+        summary = summarize_fallback_windows(windows, 200.0)
+        self.assertEqual(summary["executed_fallback_windows_count"], 3)
+        self.assertEqual(summary["accepted_fallback_windows_count"], 1)
+        self.assertEqual(summary["reverted_fallback_windows_count"], 2)
+        self.assertAlmostEqual(summary["fallback_acceptance_rate"], 0.3333, places=4)
+        self.assertAlmostEqual(summary["effective_fallback_audio_seconds"], 20.0, places=3)
+        self.assertAlmostEqual(summary["effective_fallback_ratio"], 0.1, places=4)
+        self.assertAlmostEqual(summary["discarded_fallback_seconds"], 6.0, places=3)
+        empty_summary = summarize_fallback_windows([], 200.0)
+        self.assertEqual(empty_summary["fallback_acceptance_rate"], 0.0)
+        self.assertEqual(empty_summary["discarded_fallback_seconds"], 0.0)
 
     def test_load_dotenv_sets_defaults_without_overriding_env(self):
         with tempfile.TemporaryDirectory() as tmpdir:

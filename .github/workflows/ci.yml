@@ -1,4 +1,4 @@
-name: CI (Apple Silicon Milestone 1)
+name: CI (Apple Silicon Milestone 2)
 
 on:
   push:
@@ -22,6 +22,8 @@ jobs:
           (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
       - name: Syntax, CLI help, and git whitespace checks
         run: |
-          .venv/bin/python -m py_compile scripts/benchmark.py src/**/*.py tests/test_pipeline.py
-          .venv/bin/python scripts/benchmark.py --help >/dev/null
+          .venv/bin/python -m py_compile scripts/*.py src/**/*.py tests/*.py
+          for script in scripts/benchmark.py scripts/score.py scripts/build_gt_reviewer.py; do
+            .venv/bin/python "$script" --help >/dev/null
+          done
           git diff --check

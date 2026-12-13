@@ -1,4 +1,4 @@
-# Benchmarks & Verification Status (Milestone 1)
+# Benchmarks & Verification Status (Milestone 2)
 
 [Back to README](../README.md) · [繁體中文版](../README.zh-TW.md)
 
@@ -6,14 +6,14 @@
 
 | Area | Status | Evidence / Scope |
 |---|---|---|
-| Core alignment, CJK patch, routing, pyannote runner | **Verified (Offline Unit Tests)** | 24 tests in `tests/test_pipeline.py` (synthetic & mocked fixtures; repo root & `/tmp`) |
-| Apple Silicon Fast Backends (`vibevoice`, `cohere-*-senko`, `cohere-2b-pyannote`) | **Implemented (Local Cache Required)** | Executed via `scripts/benchmark.py`; no public dataset benchmark published in this commit |
-| Hybrid Overlap Routing (`hybrid-cohere-vibevoice`) | **Experimental** | Logic implemented & unit-tested; public dataset accuracy/cost evaluation planned |
-| `CER` / `cpCER` / `DER` Scorer & Ground Truth Tooling | **Planned** | Scheduled for Milestone 2 |
-| Public Dataset Benchmark Suite | **Planned** | Scheduled for later milestone |
+| Core alignment, CJK patch, routing & guardrails | **Verified (Offline Unit Tests)** | `tests/test_pipeline.py` (synthetic & mocked fixtures) |
+| `CER` / `cpCER` / interval `DER` scorer & window slicing | **Verified (Offline Unit Tests)** | `tests/test_eval.py` & `tests/test_pipeline.py` (46 tests total across repo & `/tmp`) |
+| `build_gt_reviewer.py` & `score.py` CLI | **Verified (Synthetic CLI Tests)** | `score.py --window-start/--window-end/--collar` and `build_gt_reviewer.py` full vs `--audio-is-cropped` playback + scoring tested |
+| Hybrid Overlap Routing (`hybrid-cohere-vibevoice`) | **Experimental** | Safeguards & adoption metrics implemented; public dataset numbers pending M3 |
+| Public Dataset Benchmark Suite | **Planned** | Scheduled for Milestone 3 |
 | NVIDIA CUDA / `vLLM` Concurrency Suite | **Planned** | Scheduled for Milestone 4 |
 
 ## Public Benchmark Data Policy
 
-- No proprietary or private meeting statistics are included in this public repository.
-- Public quantitative metrics are published starting from milestones that include reproducible public datasets and standardized scoring scripts.
+- Private or proprietary recordings, transcripts, and internal benchmark tables are excluded from this public candidate history.
+- Reproducible public evaluation tables appear starting in Milestone 3.

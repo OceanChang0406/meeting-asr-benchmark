@@ -1,10 +1,10 @@
-# Meeting ASR Benchmark (Apple Silicon Baseline)
+# Meeting ASR Benchmark (Apple Silicon + Evaluation & Safeguards)
 
 [English](./README.md) | [繁體中文](./README.zh-TW.md)
 
 A reproducible multi-speaker Automatic Speech Recognition (ASR) and Speaker Diarization benchmarking harness comparing unified Audio-LLM transcription against decoupled fast ASR + dedicated diarization and an experimental overlap-triggered hybrid router on Apple Silicon.
 
-> **Project Stage Note (Milestone 1 / 4)**: This commit establishes the Apple Silicon inference backends, CJK UTF-8 word-alignment fixes, alignment engine, hybrid overlap routing prototype, and offline unit tests. Automated scoring tools, public dataset evaluation, and cross-platform deployment follow in later milestones.
+> **Project Stage Note (Milestone 2 / 4)**: This commit adds standardized `CER` / `cpCER` / interval-intersection `DER` evaluation tooling, a local HTML Ground Truth reviewer, decoupled Fast-vs-Hybrid character retention metrics, repetition hallucination guardrails, and fallback adoption/waste telemetry. Modular cross-platform refactoring, public dataset integration, and CUDA deployment follow in subsequent milestones.
 
 ---
 
@@ -16,11 +16,15 @@ flowchart TD
     A --> C["Fast Path Diarizer: Senko (CoreML CAM++) or pyannote"]
     B --> D["Alignment Engine (src/alignment/aligner.py)\nMax-Overlap + Pause Snap + Micro-Island Smoothing"]
     C --> D
-    D --> E{"Overlap Detection\n(pyannote segmentation <= 0.5s+)" }
+    D --> E{"Overlap Detection\n(pyannote segmentation)"}
     E -- "Low Overlap / Within Fast Path" --> F["Fast Path Speaker Transcript"]
-    E -- "Experimental Hybrid: Overlaps Selected within Budget" --> G["Sliced Windows -> VibeVoice-ASR 4-bit MLX"]
-    G --> H["CAM++ Centroid Cosine Mapping\n-> Window Splice"]
-    H --> I["Hybrid Speaker Transcript"]
+    E -- "Experimental Hybrid: Within Fallback Budget" --> G["Sliced Windows -> VibeVoice-ASR 4-bit MLX"]
+    G --> H{"Safeguards:\n>= 2 Speakers & Hallucination Check"}
+    H -- "Failed / Single Speaker" --> I["Revert Window to Fast Path"]
+    H -- "Passed" --> J["CAM++ Centroid Mapping -> Window Splice"]
+    I --> K["Evaluated Output + Adoption Telemetry"]
+    J --> K
+    K --> L["scripts/score.py (CER / cpCER / DER)"]
 ```
 
 ### Supported Backends & Status
@@ -31,7 +35,7 @@ flowchart TD
 | `cohere-nano-senko` | `mlx-community/cohere-transcribe-2.0-nano-6bit` + `senko` | **Implemented & Offline-Tested** | Apple Silicon MLX + CoreML |
 | `cohere-2b-senko` | `mlx-community/cohere-transcribe-2.0-6bit` + `senko` | **Implemented & Offline-Tested** | Apple Silicon MLX + CoreML |
 | `cohere-2b-pyannote` | `mlx-community/cohere-transcribe-2.0-6bit` + `pyannote community-1` | **Implemented & Offline-Tested** *(requires gated HF token)* | Apple Silicon MLX + MPS/CPU |
-| `hybrid-cohere-vibevoice` | `cohere-2b-senko` + `pyannote` overlap + `VibeVoice` + `CAM++` | **Experimental** *(cost/quality tradeoff under evaluation)* | Apple Silicon MLX + CoreML |
+| `hybrid-cohere-vibevoice` | `cohere-2b-senko` + `pyannote` overlap + `VibeVoice` + `CAM++` | **Experimental** *(safeguards + adoption telemetry enabled; cost/quality tradeoff under evaluation)* | Apple Silicon MLX + CoreML |
 
 ---
 
@@ -58,13 +62,18 @@ ASR/
 │   │   └── pyannote_runner.py      # pyannote community-1 runner with MPS -> CPU fallback
 │   ├── alignment/
 │   │   └── aligner.py              # Nearest-neighbor, pause-boundary snap, & micro-island smoothing
-│   └── routing/
-│       ├── overlap_detector.py     # pyannote segmentation overlap windows & budget enforcement
-│       └── hybrid_router.py        # WAV slicing, CAM++ speaker centroid mapping, & turn splicing
+│   ├── routing/
+│   │   ├── overlap_detector.py     # pyannote segmentation overlap windows & budget enforcement
+│   │   └── hybrid_router.py        # WAV slicing, CAM++ mapping, hallucination guardrails & adoption telemetry
+│   └── eval/
+│       └── metrics.py              # CER / cpCER / interval-intersection DER & word-level window slicing
 ├── scripts/
-│   └── benchmark.py                # Unified Apple Silicon CLI benchmark entrypoint
+│   ├── benchmark.py                # Unified Apple Silicon CLI benchmark entrypoint
+│   ├── build_gt_reviewer.py        # Local HTML audio review & Ground Truth exporter
+│   └── score.py                    # Batch CER / cpCER / DER scorer with boundary-straddle alerts
 └── tests/
-    └── test_pipeline.py            # 24 offline unit tests (synthetic & mocked fixtures)
+    ├── test_pipeline.py            # Core alignment, patch, routing & guardrail tests
+    └── test_eval.py                # CER / cpCER / DER, window slicing & CLI validation tests
 ```
 
 ---
@@ -72,10 +81,10 @@ ASR/
 ## Quick Start
 
 ### 1. Prerequisites
-- **OS & Hardware**: macOS on Apple Silicon (`arm64`), `16–32 GB` unified memory recommended (8+ GB needed for 4-bit 7B VibeVoice weights).
+- **OS & Hardware**: macOS on Apple Silicon (`arm64`), `16–32 GB` unified memory recommended.
 - **Toolchain**: Python `>=3.12,<3.13` and `uv`.
-- **Audio Format**: Input recordings must be `16 kHz` mono `16-bit PCM WAV`.
-- **Offline Model Cache**: Defaults to `$XDG_CACHE_HOME/huggingface` or `~/.cache/huggingface` with offline mode (`HF_HUB_OFFLINE=1`) enabled by default. Pass `--allow-online` on first download, and run `hf auth login` after accepting upstream terms for `pyannote/speaker-diarization-community-1`. Copy `.env.example` to `.env` to customize `HF_HOME`.
+- **Audio Format**: `16 kHz` mono `16-bit PCM WAV`.
+- **Offline Model Cache**: Defaults to `$XDG_CACHE_HOME/huggingface` or `~/.cache/huggingface` with `HF_HUB_OFFLINE=1`. Pass `--allow-online` on first download, and run `hf auth login` for `pyannote/speaker-diarization-community-1`. Copy `.env.example` to `.env` to customize `HF_HOME`.
 
 ### 2. Install & Run Offline Unit Tests (No Private Data or Model Downloads Required)
 
@@ -86,31 +95,35 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-Expected: **24 tests** pass (`OK`).
+Expected: **46 tests** pass (`OK`).
 
-### 3. Run an Apple Silicon Benchmark on a Local 16 kHz Mono WAV
+### 3. Run Inference, Review Ground Truth, and Score Predictions
 
 ```bash
-# Inspect CLI flags
-.venv/bin/python scripts/benchmark.py --help
-
-# Cohere Transcribe 2 2B (6-bit MLX) + Senko (CoreML CAM++)
-.venv/bin/python scripts/benchmark.py cohere-2b-senko path/to/audio_16k.wav out_cohere_2b.json \
+# Run Cohere 2B + Senko on a local 16 kHz mono WAV
+.venv/bin/python scripts/benchmark.py cohere-2b-senko path/to/audio_16k.wav out_2b.json \
   --transcript-mode clean --senko-mer-cos 0.81 --allow-online --overwrite
 
-# Experimental Hybrid Mode (Fast Path + pyannote overlap detection + VibeVoice fallback)
-.venv/bin/python scripts/benchmark.py hybrid-cohere-vibevoice path/to/audio_16k.wav out_hybrid.json \
-  --transcript-mode clean --max-fallback-ratio 0.25 --allow-online --overwrite
+# Launch standalone HTML reviewer on a window (e.g., 60s to 135s)
+.venv/bin/python scripts/build_gt_reviewer.py \
+  --audio path/to/audio_16k.wav --seed out_2b.json \
+  --out-html review.html --out-draft gt_draft.json \
+  --window-start 60 --window-end 135
+
+# Score one or more predictions against a finalized Ground Truth JSON
+.venv/bin/python scripts/score.py gt_final.json out_2b.json \
+  --window-start 60 --window-end 135 --collar 0.25 --out score_report.json
 ```
+
+> Note for `build_gt_reviewer.py`: Draft and exported GT JSONs always normalize `turns` relative to `--window-start` (`0s` to `window_end - window_start`) to match `scripts/score.py --window-start/--window-end`. By default, `--audio` is treated as the full recording on the `--seed` timeline, so HTML playback automatically adds `playback_offset = window_start` (seeking to `window_start + t.start` and stopping at `window_start + t.end`). If `--audio` is already pre-cropped to start at `--window-start`, pass `--audio-is-cropped` (`playback_offset = 0s`).
 
 ---
 
 ## Results & Known Limitations
 
-- **No Public Dataset Metrics Yet in This Milestone**: Quantitative scoring tools and public dataset benchmarks are introduced in later milestones. Private development logs and proprietary recordings are strictly withheld from this public repository.
-- **Char Retention Scope (`v1`)**: `char_retention_ratio` in this commit reflects Fast Path alignment retention (`aligned_non_punct_chars / asr_non_punct_chars`). In `hybrid-cohere-vibevoice`, `v1` propagates the Fast Path ratio rather than recomputing final spliced character retention.
-- **Hybrid Tradeoff**: Fallback window overrides are bounded by `max_fallback_ratio` (default `0.25`) and revert empty VibeVoice windows back to Fast Path; single-speaker override guards (`min_override_speakers=2`) and repetition hallucination checks are introduced in Milestone 2.
-- **CI Workflow**: `.github/workflows/ci.yml` targets `macos-15` for locked offline unit tests and CLI checks (pre-verified locally; not yet executed on hosted GitHub Actions).
+- **Evaluation Framework Verified Offline; Public Dataset Integration Next**: All 46 unit tests (`CER`, `cpCER`, interval-intersection `DER`, boundary-straddle checks, reviewer playback offset & scoring alignment, hallucination guards, and CLI validation) pass on synthetic fixtures. Standardized public benchmark datasets and reproducible public results are introduced in the next milestone; private internal metrics remain excluded.
+- **Fair Window Slicing (`metrics.py`)**: Word-level backends (`cohere-*`, `hybrid-*`) slice text and diarization turns within `[window_start, window_end]` precisely at word boundaries, while `vibevoice` turn-level text warns on boundary-straddling turns and computes `DER` via exact `[window_start, window_end]` interval intersection.
+- **CI Workflow**: `.github/workflows/ci.yml` targets `macos-15` for locked offline tests and CLI checks (pre-verified locally; not yet executed on hosted GitHub Actions).
 
 ---
 

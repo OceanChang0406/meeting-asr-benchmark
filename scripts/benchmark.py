@@ -34,11 +34,14 @@ from src.diarization.pyannote_runner import (
     run_pyannote_diarization,
 )
 from src.routing.hybrid_router import (
+    build_hybrid_segments,
     compute_vibevoice_max_tokens,
+    detect_vibevoice_hallucination,
     extract_local_centroids_with_senko,
     map_local_speakers_to_global,
     slice_wav_segment,
     splice_hybrid_turns,
+    summarize_fallback_windows,
 )
 from src.routing.overlap_detector import (
     build_fallback_windows,
@@ -592,12 +595,24 @@ def run_hybrid_cohere_vibevoice(
                     )
                 fallback_mapping_seconds += perf_counter() - t_map
 
+                mapped_speakers = {t["speaker"] for t in mapped_turns if t.get("speaker") is not None}
+                hallucination_reason = detect_vibevoice_hallucination(mapped_turns, actual_clip_dur)
+                if not mapped_turns:
+                    revert_reason: str | None = "empty"
+                elif hallucination_reason is not None:
+                    revert_reason = hallucination_reason
+                elif len(mapped_speakers) < 2:
+                    revert_reason = "single_speaker"
+                else:
+                    revert_reason = None
+
                 fallback_windows_data.append(
                     {
                         **win,
                         "max_tokens": clip_max_tokens,
                         "vibevoice_seconds": round(vv_elapsed, 3),
-                        "reverted_to_fast_path": len(mapped_turns) == 0,
+                        "revert_reason": revert_reason,
+                        "reverted_to_fast_path": revert_reason is not None,
                         "speaker_mapping": mapping,
                         "mapping_scores": map_scores,
                         "mapped_turns": mapped_turns,
@@ -608,7 +623,15 @@ def run_hybrid_cohere_vibevoice(
 
     t_splice = perf_counter()
     hybrid_turns = splice_hybrid_turns(fast_words, fallback_windows_data)
+    hybrid_segments = build_hybrid_segments(fast_words, fallback_windows_data)
     splice_seconds = perf_counter() - t_splice
+
+    fast_path_char_retention_ratio = fast_res["char_retention_ratio"]
+    hybrid_non_punct_chars = sum(count_non_punct_chars(t["text"]) for t in hybrid_turns)
+    hybrid_vs_fast_char_ratio = (
+        round(hybrid_non_punct_chars / asr_chars, 4) if asr_chars > 0 else 1.0
+    )
+    fb_summary = summarize_fallback_windows(fallback_windows_data, audio_duration)
 
     setup_seconds = asr_setup_seconds + diarizer_setup_seconds + overlap_setup_seconds + vibevoice_setup_seconds
     processing_seconds = (
@@ -655,15 +678,16 @@ def run_hybrid_cohere_vibevoice(
         "peak_mlx_bytes": mx.get_peak_memory(),
         "asr_non_punct_chars": asr_chars,
         "aligned_non_punct_chars": aligned_chars,
-        "char_retention_ratio": char_retention_ratio,
+        "fast_path_char_retention_ratio": fast_path_char_retention_ratio,
+        "hybrid_non_punct_chars": hybrid_non_punct_chars,
+        "hybrid_vs_fast_char_ratio": hybrid_vs_fast_char_ratio,
+        "char_retention_ratio": hybrid_vs_fast_char_ratio,
         "alignment_fallback_count": fast_res["alignment_fallback_count"],
         "alignment_fallback_chunks": fast_res["alignment_fallback_chunks"],
         "candidate_fallback_windows_count": len(candidate_windows),
         "candidate_fallback_ratio": candidate_fallback_ratio,
         "budget_capped": budget_capped,
-        "reverted_fallback_windows_count": sum(
-            1 for w in fallback_windows_data if w["reverted_to_fast_path"]
-        ),
+        **fb_summary,
         "dropped_fallback_windows": [
             {
                 "start": w["start"],
@@ -682,6 +706,7 @@ def run_hybrid_cohere_vibevoice(
         "total_overlap_seconds": overlap_res["total_overlap_seconds"],
         "fallback_windows": fallback_windows_data,
         "fast_path_turns": fast_res["turns"],
+        "segments": hybrid_segments,
         "turns": hybrid_turns,
         "fast_path_text": fast_res["text"],
     }

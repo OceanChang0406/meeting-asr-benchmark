@@ -1,22 +1,21 @@
-# Architecture Design (Milestone 1: Apple Silicon Baseline)
+# Architecture Design (Milestone 2: Evaluation & Hybrid Safeguards)
 
 [Back to README](../README.md) · [繁體中文版](../README.zh-TW.md)
 
-## Design Principles
+## Pipeline & Evaluation Architecture
 
-1. **Decouple ASR Accuracy from Diarization Cost**: Large 7B Audio-LLMs (`VibeVoice-ASR`) capture overlapping speakers jointly but require heavy memory bandwidth and high per-minute compute. Pairing a fast 2B/450M ASR model (`Cohere Transcribe 2`) with dedicated diarization (`Senko` / `pyannote`) enables low-latency batch processing.
-2. **Preserve Long-Form CJK Integrity**: Upstream `mlx-audio` tokenization can drop incomplete UTF-8 byte tokens or raise `ValueError` in CTC forced alignment when dense fast speech exceeds chunk boundaries (`src/asr/cohere_patch.py`).
-3. **Selective Overlap Refinement (Experimental)**: Rather than running a 7B model over an entire recording, `hybrid-cohere-vibevoice` runs `pyannote` segmentation to locate overlap intervals, caps total rerun duration with a deterministic budget, re-transcribes only dense overlap windows with `VibeVoice-ASR`, and maps local speakers back onto global IDs using `CAM++` speaker centroids.
+Milestone 2 extends the Apple Silicon baseline with standardized speaker-attributed scoring (`src/eval/metrics.py`), interactive browser-free local review HTML generation (`scripts/build_gt_reviewer.py`), and production guardrails for the experimental hybrid router (`src/routing/hybrid_router.py`).
 
-## Module Inventory (Milestone 1)
+## New & Updated Components
 
-- `src/asr/cohere_patch.py`: Monkey-patches `mlx_audio` CJK alignment to reassemble UTF-8 byte-fallback tokens, merge ASCII subwords, count non-punctuation characters, and fall back to monotonic `linear_fallback_align()` when `ctc_spans` raises `ValueError`.
-- `src/diarization/pyannote_runner.py`: Resolves `auto` -> `mps`/`cpu` PyTorch devices, retries on `cpu` if MPS fails with `RuntimeError`, and extracts both `exclusive` and `standard` speaker turns.
-- `src/alignment/aligner.py`: Maps word-level timestamps to speaker turns via:
-  1. Max interval overlap voting (with `nearest_tolerance = 0.5s` fallback)
-  2. Tight-gap pause-boundary snapping (`tight_gap = 0.06s`, `pause_gap = 0.25s`)
-  3. Micro-island smoothing (`island_max_words = 2`, `island_max_duration = 0.4s`, flanked by the same non-`None` speaker; no filler-word exemption)
-  4. Grouping consecutive same-speaker words into turns (`src/alignment/aligner.py` merges purely by speaker in Milestone 1; `turn_pause_split = 1.5s` same-speaker pause splitting is added in Milestone 2)
-- `src/routing/overlap_detector.py`: Runs `pyannote/speaker-diarization-community-1` segmentation to extract `overlap_intervals`, expands intervals into pause-snapped windows, and enforces `max_fallback_ratio` by sorting candidate windows by `overlap_seconds` descending, overlap ratio (`overlap_seconds / duration`) descending, and `start` time ascending.
-- `src/routing/hybrid_router.py`: Slices temporary 16 kHz WAV windows, extracts `CAM++` embeddings via Senko when global centroids are available, solves optimal global-local speaker assignment, and splices verified windows back into Fast Path turns.
-- `scripts/benchmark.py`: Single CLI runner for `vibevoice`, `cohere-nano-senko`, `cohere-2b-senko`, `cohere-2b-pyannote`, and `hybrid-cohere-vibevoice`.
+- **`src/eval/metrics.py`**:
+  - `compute_cer()` & `compute_cpcer()`: NFKC + punctuation-normalized Levenshtein character error rate and speaker-permutation-invariant `cpCER` using optimal Linear Sum Assignment (`scipy.optimize.linear_sum_assignment`).
+  - `compute_der()`: Diarization Error Rate supporting configurable forgiveness `--collar` (`0.25s` and strict `0.0s`) via overlapping event decomposition (`missed`, `false_alarm`, `confusion`).
+  - **Word-level vs. interval window slicing**: `cohere-*` and `hybrid-*` slice words precisely within `[window_start, window_end]`; `load_diarization_turns_from_benchmark_json()` intersects raw intervals against `[window_start, window_end]` after filtering `None` timestamps, decoupling `DER` fairness from turn-level text boundaries.
+- **`src/routing/hybrid_router.py`**:
+  - `detect_vibevoice_hallucination()`: rejects Slow Path overrides whose output rate exceeds `14 chars/s` (`len >= 20`) or exhibits repetitive 3-gram collapse (`len >= 30`, unique 3-gram ratio `< 0.35`).
+  - `summarize_fallback_windows()`: computes `fallback_acceptance_rate`, `effective_fallback_ratio`, `discarded_fallback_seconds`, and reverts reasons (`empty`, `single_speaker`, `hallucination_*`).
+- **`scripts/benchmark.py`**:
+  - Separates `fast_path_char_retention_ratio` from `hybrid_vs_fast_char_ratio`.
+- **`scripts/score.py` & `scripts/build_gt_reviewer.py`**:
+  - CLI validation for `--collar >= 0` and `--window-start < --window-end`; JSON + Markdown scoring table output and standalone single-file HTML annotation tool that exports window-relative GT JSON while applying `playback_offset = window_start` for full recordings (or `0s` with `--audio-is-cropped`).
