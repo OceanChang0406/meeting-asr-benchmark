@@ -22,6 +22,11 @@ def get_alignment_fallbacks() -> list[dict]:
     return list(_ALIGNMENT_FALLBACKS)
 
 
+def set_alignment_fallbacks(events: list[dict]) -> None:
+    """Replace the recorded events, e.g. after re-run chunks superseded their original ones."""
+    _ALIGNMENT_FALLBACKS[:] = list(events)
+
+
 def _utf8_expected_len(lead_byte: int) -> int:
     if lead_byte <= 0x7F:
         return 1

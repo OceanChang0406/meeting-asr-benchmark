@@ -47,6 +47,7 @@ docs/*
 !scripts
 scripts/*
 !scripts/benchmark.py
+!scripts/attribute_errors.py
 !scripts/build_gt_reviewer.py
 !scripts/export_deploy_bundle.py
 !scripts/gpu_benchmark.py
@@ -64,6 +65,7 @@ src/alignment/*
 src/asr/*
 !src/asr/__init__.py
 !src/asr/cohere_mlx.py
+!src/asr/cohere_guard.py
 !src/asr/cohere_patch.py
 !src/asr/cohere_vllm.py
 !src/asr/vibevoice_mlx.py
@@ -76,6 +78,7 @@ src/diarization/*
 src/eval/*
 !src/eval/__init__.py
 !src/eval/aishell4.py
+!src/eval/attribution.py
 !src/eval/metrics.py
 !src/eval/provenance.py
 !src/pipeline
@@ -92,6 +95,8 @@ src/routing/*
 !tests
 tests/*
 !tests/test_aishell4.py
+!tests/test_attribution.py
+!tests/test_cohere_guard.py
 !tests/test_cuda_p0.py
 !tests/test_eval.py
 !tests/test_gpu_benchmark.py

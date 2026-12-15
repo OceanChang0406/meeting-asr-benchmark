@@ -2,7 +2,7 @@
 
 [English](./README.md) | [繁體中文](./README.zh-TW.md)
 
-本專案是一套可重現的多語者語音辨識（ASR）與語者分離（Speaker Diarization）評測架構，支援 **Apple Silicon（MLX + CoreML）** 與模組化 **NVIDIA CUDA / vLLM** 部署工具，包含中文 CJK UTF-8 對齊修補、`CER` / `cpCER` / 時間區間交集 `DER` 計分器、實驗性重疊觸發雙速混合分流，以及公開 `AISHELL-4` 測試集管線。
+本專案是一套可重現的多語者語音辨識（ASR）與語者分離（Speaker Diarization）評測架構，支援 **Apple Silicon（MLX + CoreML）** 與模組化 **NVIDIA CUDA / vLLM** 部署工具，包含中文 CJK UTF-8 對齊修補、`CER` / `cpCER` / 時間區間交集 `DER` 計分器、實驗性重疊觸發雙速混合分流、MLX Cohere 後端的選用重複生成防護，以及公開 `AISHELL-4` 測試集管線。
 
 ---
 
@@ -62,20 +62,21 @@ ASR/
 │       └── manifest.json           # 5 組公開 AISHELL-4 測試切片與 SHA-256 checksum
 ├── deploy/cuda/                    # Dockerfile, check_env.py (--require-cuda), Colab L4 Notebook, GPUTW 與 vLLM 腳本
 ├── src/
-│   ├── asr/                        # cohere_patch.py, cohere_mlx.py, vibevoice_mlx.py, cohere_vllm.py
+│   ├── asr/                        # cohere_patch.py, cohere_mlx.py, cohere_guard.py, vibevoice_mlx.py, cohere_vllm.py
 │   ├── diarization/                # senko_runner.py, pyannote_runner.py
 │   ├── alignment/                  # aligner.py
 │   ├── routing/                    # overlap_detector.py, hybrid_router.py
 │   ├── pipeline/                   # fast.py, hybrid.py
-│   └── eval/                       # metrics.py, aishell4.py, provenance.py
+│   └── eval/                       # metrics.py, attribution.py, aishell4.py, provenance.py
 ├── scripts/
 │   ├── benchmark.py                # 統一跨平台 CLI（支援 `--config` YAML 覆寫）
+│   ├── attribute_errors.py          # 依時間區間歸因編輯錯誤的診斷工具（僅輸出統計數字）
 │   ├── gpu_benchmark.py            # CUDA / vLLM 常駐暖機、ASR-only / E2E 併發壓測與版本追溯
 │   ├── export_deploy_bundle.py     # Tracked 交集乾淨部署包產生器（去除 UID/GID 與符號連結）
 │   ├── prepare_aishell4.py         # 可重現下載與切分 AISHELL-4 公開切片
 │   ├── build_gt_reviewer.py        # 單檔本機 HTML 音檔試聽／校對與 GT JSON 工具
 │   └── score.py                    # 批次計算 CER / cpCER / 區間交集 DER CLI
-└── tests/                          # 共 89 項離線單元與 Mock 測試（橫跨 7 個測試模組）
+└── tests/                          # 共 149 項離線單元與 Mock 測試（橫跨 9 個測試模組）
 ```
 
 ---
@@ -97,7 +98,7 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-預期結果：**89 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
+預期結果：**149 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
 
 ### 3. 重現公開 `AISHELL-4` 流程、環境檢查與產生乾淨部署包
 
@@ -113,6 +114,11 @@ root="$(git rev-parse --show-toplevel)"
   cohere-2b-senko data/public/aishell4/audio/smoke_45s.wav /tmp/smoke_45s_pred.json \
   --allow-online --overwrite
 .venv/bin/python scripts/score.py data/public/aishell4/gt/smoke_45s_gt.json /tmp/smoke_45s_pred.json
+
+# 選用：MLX Cohere 後端的重複生成防護（輸出會多一個 "cohere_guard" 報告）
+.venv/bin/python scripts/benchmark.py --config configs/m4_default.yaml \
+  cohere-2b-senko data/public/aishell4/audio/overlap_3m.wav /tmp/overlap_3m_guard.json \
+  --allow-online --overwrite --cohere-guard
 
 # 產出乾淨遠端 GPU / Colab 部署包（不含私有資料、實際 .env 或 .git）
 .venv/bin/python scripts/export_deploy_bundle.py --out /tmp/asr_deploy_bundle.tar.gz
@@ -142,7 +148,7 @@ Apple M4（32 GB），Cohere 6-bit + Senko。每組執行一次，處理時間�
 
 60 分鐘為兩場會議串接的壓力測試，僅用於觀察長音訊處理。部分切片共用音源，請勿合併計算平均準確率。
 
-[完整 15 組結果與限制](./docs/benchmarks.md) 包含 pyannote、VibeVoice 和 Hybrid。[重現步驟](./docs/experiments.md) 可在本機產生預測與評分。公開報告只列彙總數據。
+[完整 15 組結果與限制](./docs/benchmarks.md) 包含 pyannote、VibeVoice 和 Hybrid，以及同一基準下量測的[選用重複生成防護](./docs/benchmarks.md#repetition-guard-opt-in)。[重現步驟](./docs/experiments.md) 可在本機產生預測與評分。公開報告只列彙總數據。
 
 ---
 

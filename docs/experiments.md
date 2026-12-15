@@ -41,6 +41,37 @@ for slice in smoke_45s short_4m overlap_3m medium_25m long_60m_synthetic; do
 done
 ```
 
+### Opt-in repetition guard for the MLX Cohere backends
+
+mlx-audio decodes each chunk of at most 35 seconds greedily with a 1024-token budget. On rare chunks the decoder falls into a repetition loop: one character until the budget is exhausted, or a short phrase many times in a row. An exhausted budget and the CTC fallback do not always occur together: only the single-character case needed the fallback. `--cohere-guard` re-runs only such chunks, with the same model and decode settings, as two sample-exact halves that together cover the chunk. A chunk is replaced only when both halves and the joined result pass every check: the words carry the ASR text, the timestamps stay inside the window, neither half nor the joined text shows a strong repetition or two auxiliary signals, and the window stayed within its time budget. Otherwise the original chunk is kept and flagged for review. Nothing is truncated or deleted.
+
+```bash
+# Paired run with the guard on (the control run is the same command without --cohere-guard)
+.venv/bin/python scripts/benchmark.py --config configs/m4_default.yaml \
+  cohere-2b-senko "$data/audio/overlap_3m.wav" "$out/overlap_3m_guard.json" --cohere-guard
+
+# Attribute the scorer's edits to time regions. Prints counts only and refuses to run
+# when its replay of the edit path disagrees with the scorer. The whole-file row does not
+# depend on the bin width; the estimated chunk count needs --audio and is unknown without it.
+.venv/bin/python scripts/attribute_errors.py "$data/gt/overlap_3m_gt.json" \
+  "$out/overlap_3m_cohere-2b-senko.json" --audio "$data/audio/overlap_3m.wav" --window 33 63.7
+```
+
+| Setting | Default | Signal or limit |
+|---|---:|---|
+| `--cohere-guard-max-same-char` | 10 | Strong: longest run of one character in a chunk |
+| `--cohere-guard-max-phrase-repeat` | 5 | Strong: back-to-back repeats of a 2–8 character phrase |
+| Token budget reached | — | Strong: the chunk ended without EOS (read from the decoder, unknown if unobservable) |
+| `--cohere-guard-max-chars-per-second` | 12 | Auxiliary: characters per second of chunk audio |
+| CTC capacity fallback | — | Auxiliary: the chunk needed the alignment fallback. For a re-run it is the half itself, and for the joined window either half |
+| `--cohere-guard-max-rerun-windows` | 4 | Budget: windows re-run per file |
+| `--cohere-guard-max-rerun-ratio` | 0.25 | Budget: re-run audio relative to the input, never below one full chunk |
+| `--cohere-guard-rerun-timeout-seconds` | 60 | Cooperative timeout per window |
+
+One strong signal, or two auxiliary signals together, schedules a re-run. Every limit is also accepted as a `cohere_guard_*` key in the YAML config; explicit CLI flags win. With the guard on, the output JSON gains a `cohere_guard` report with the effective limits, per-chunk signals and the counts of candidate, triggered, re-run, adopted, reverted, budget-skipped and review-flagged windows. The report holds counts and time ranges, never transcript text.
+
+Timing: `processing_seconds` is the sum of ASR, diarization and alignment seconds, and `rtf` divides it by the audio seconds. With the guard on, `asr_seconds` contains the whole guard stage once: the sub-inferences (`seconds.rerun_*`) and the rest of the stage (`seconds.guard_overhead`: re-reading the audio, scanning the chunks, validating and splicing). `seconds.guard_total` is their sum and is not added on top. Model loading stays in `setup_seconds`. [Results](benchmarks.md#repetition-guard-opt-in).
+
 ## 1. Separating Cold Model Load from Warm Inference
 
 `scripts/gpu_benchmark.py` isolates initialization from steady-state serving throughput:

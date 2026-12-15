@@ -8,6 +8,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
+from src.asr.cohere_guard import GuardThresholds
 from src.asr.cohere_patch import count_non_punct_chars
 from src.asr.vibevoice_mlx import load_vibevoice_mlx_model, transcribe_vibevoice_mlx
 from src.diarization.pyannote_runner import PYANNOTE_COMMUNITY_REPO
@@ -58,6 +59,7 @@ def run_hybrid_cohere_vibevoice(
     max_window_seconds: float,
     max_fallback_ratio: float,
     local_files_only: bool,
+    cohere_guard: GuardThresholds | None = None,
 ) -> dict[str, Any]:
     """Run Fast Path Cohere 2B + Senko, then refine active overlaps with VibeVoice + CAM++ mapping."""
     cohere_repo, _ = MODELS["cohere-2b-senko"]
@@ -73,6 +75,7 @@ def run_hybrid_cohere_vibevoice(
         local_files_only=local_files_only,
         senko_device=senko_device,
         free_asr_model=True,
+        cohere_guard=cohere_guard,
     )
     resolved_cohere_rev = fast_res["models"][cohere_repo]
     asr_setup_seconds = fast_res["asr_setup_seconds"]
@@ -229,7 +232,7 @@ def run_hybrid_cohere_vibevoice(
 
     pyannote_ver = safe_package_version("pyannote-audio")
     speakers = sorted({t["speaker"] for t in hybrid_turns if t.get("speaker") is not None})
-    return {
+    result = {
         "models": {
             cohere_repo: resolved_cohere_rev,
             "senko": fast_res["models"]["senko"],
@@ -295,3 +298,7 @@ def run_hybrid_cohere_vibevoice(
         "turns": hybrid_turns,
         "fast_path_text": fast_res["text"],
     }
+    if "cohere_guard" in fast_res:
+        # The guard already ran on the Fast Path before any VibeVoice window was cut from it.
+        result["cohere_guard"] = fast_res["cohere_guard"]
+    return result

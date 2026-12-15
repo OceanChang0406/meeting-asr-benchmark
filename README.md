@@ -2,7 +2,7 @@
 
 [English](./README.md) | [繁體中文](./README.zh-TW.md)
 
-A reproducible multi-speaker Automatic Speech Recognition (ASR) and Speaker Diarization benchmarking suite built for **Apple Silicon (MLX + CoreML)** with modular **NVIDIA CUDA / vLLM** deployment scaffolding, CJK UTF-8 word alignment fixes, standardized `CER` / `cpCER` / interval-intersection `DER` scoring, an experimental overlap-triggered hybrid router, and a public `AISHELL-4` benchmark pipeline.
+A reproducible multi-speaker Automatic Speech Recognition (ASR) and Speaker Diarization benchmarking suite built for **Apple Silicon (MLX + CoreML)** with modular **NVIDIA CUDA / vLLM** deployment scaffolding, CJK UTF-8 word alignment fixes, standardized `CER` / `cpCER` / interval-intersection `DER` scoring, an experimental overlap-triggered hybrid router, an opt-in repetition guard for the MLX Cohere backends, and a public `AISHELL-4` benchmark pipeline.
 
 ---
 
@@ -62,20 +62,21 @@ ASR/
 │       └── manifest.json           # 5 public AISHELL-4 test slices & SHA-256 checksums
 ├── deploy/cuda/                    # Dockerfile, check_env.py (--require-cuda), Colab L4 notebook, GPUTW & vLLM scripts
 ├── src/
-│   ├── asr/                        # cohere_patch.py, cohere_mlx.py, vibevoice_mlx.py, cohere_vllm.py
+│   ├── asr/                        # cohere_patch.py, cohere_mlx.py, cohere_guard.py, vibevoice_mlx.py, cohere_vllm.py
 │   ├── diarization/                # senko_runner.py, pyannote_runner.py
 │   ├── alignment/                  # aligner.py
 │   ├── routing/                    # overlap_detector.py, hybrid_router.py
 │   ├── pipeline/                   # fast.py, hybrid.py
-│   └── eval/                       # metrics.py, aishell4.py, provenance.py
+│   └── eval/                       # metrics.py, attribution.py, aishell4.py, provenance.py
 ├── scripts/
 │   ├── benchmark.py                # Unified Apple M4 / CUDA / vLLM CLI + YAML overrides
+│   ├── attribute_errors.py          # Edit-path error attribution per time region (diagnostic, counts only)
 │   ├── gpu_benchmark.py            # Persistent cold/warm GPU harness, concurrency telemetry & provenance
 │   ├── export_deploy_bundle.py     # Tracked-intersection clean tarball exporter (strips UID/GID & symlinks)
 │   ├── prepare_aishell4.py         # Reproducible AISHELL-4 downloader & slicer
 │   ├── build_gt_reviewer.py        # Standalone HTML audio review & Ground Truth exporter
 │   └── score.py                    # CER / cpCER / interval-intersection DER scorer
-└── tests/                          # 89 offline unit & mock tests across 7 modules
+└── tests/                          # 149 offline unit & mock tests across 9 modules
 ```
 
 ---
@@ -97,7 +98,7 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-Expected: **89 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
+Expected: **149 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
 
 ### 3. Reproduce Public `AISHELL-4` Pipeline & Check Environment
 
@@ -113,6 +114,11 @@ Expected: **89 tests** pass (`OK`). All CLI/pipeline modules import cleanly on L
   cohere-2b-senko data/public/aishell4/audio/smoke_45s.wav /tmp/smoke_45s_pred.json \
   --allow-online --overwrite
 .venv/bin/python scripts/score.py data/public/aishell4/gt/smoke_45s_gt.json /tmp/smoke_45s_pred.json
+
+# Optional: opt-in repetition guard for the MLX Cohere backends (adds a "cohere_guard" report)
+.venv/bin/python scripts/benchmark.py --config configs/m4_default.yaml \
+  cohere-2b-senko data/public/aishell4/audio/overlap_3m.wav /tmp/overlap_3m_guard.json \
+  --allow-online --overwrite --cohere-guard
 
 # Build a clean deployment bundle (.tar.gz) for Colab L4 / remote GPU
 .venv/bin/python scripts/export_deploy_bundle.py --out /tmp/asr_deploy_bundle.tar.gz
@@ -142,7 +148,7 @@ Apple M4 (32 GB), Cohere 6-bit + Senko. One run per configuration. Processing ex
 
 The 60-minute input joins two meetings for stress testing only. Several slices share source audio, so avoid pooling their accuracy scores.
 
-[All 15 results and limitations](./docs/benchmarks.md) include pyannote, VibeVoice and Hybrid. [Reproduce the runs](./docs/experiments.md) locally. The report publishes aggregate metrics only.
+[All 15 results and limitations](./docs/benchmarks.md) include pyannote, VibeVoice and Hybrid, plus the [opt-in repetition guard](./docs/benchmarks.md#repetition-guard-opt-in) measured against the same baseline. [Reproduce the runs](./docs/experiments.md) locally. The report publishes aggregate metrics only.
 
 ---
 

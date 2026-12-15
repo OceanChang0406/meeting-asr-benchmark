@@ -8,14 +8,14 @@ The repository cleanly separates speech recognition adapters, diarization engine
 
 ```text
 src/
-├── asr/          # cohere_patch.py, cohere_mlx.py, vibevoice_mlx.py, cohere_vllm.py
+├── asr/          # cohere_patch.py, cohere_mlx.py, cohere_guard.py, vibevoice_mlx.py, cohere_vllm.py
 ├── diarization/  # senko_runner.py, pyannote_runner.py
 ├── alignment/    # aligner.py
 ├── routing/      # overlap_detector.py, hybrid_router.py
 ├── pipeline/     # fast.py, hybrid.py
-└── eval/         # metrics.py, aishell4.py, provenance.py
+└── eval/         # metrics.py, attribution.py, aishell4.py, provenance.py
 deploy/cuda/      # Dockerfile, check_env.py, colab_l4_benchmark.ipynb, start_vllm_cohere.sh, run_gputw_benchmark.sh
-scripts/          # benchmark.py, gpu_benchmark.py, export_deploy_bundle.py, prepare_aishell4.py, build_gt_reviewer.py, score.py
+scripts/          # benchmark.py, attribute_errors.py, gpu_benchmark.py, export_deploy_bundle.py, prepare_aishell4.py, build_gt_reviewer.py, score.py
 ```
 
 ## Milestone 4 Additions

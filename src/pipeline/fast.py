@@ -9,6 +9,7 @@ from time import perf_counter
 from typing import Any, Callable
 
 from src.alignment.aligner import align_words_to_turns
+from src.asr.cohere_guard import GuardThresholds
 from src.asr.cohere_mlx import (
     COHERE_MLX_MODELS,
     clear_mlx_cache,
@@ -115,6 +116,9 @@ def _build_aligned_result(
         "segments": aligned["words"],
     }
     result.update(extra_meta)
+    if asr_out.get("cohere_guard"):
+        # Only present when the MLX repetition guard ran; absent output stays baseline-compatible.
+        result["cohere_guard"] = asr_out["cohere_guard"]
     return result
 
 
@@ -203,6 +207,7 @@ def run_cohere_senko_core(
     local_files_only: bool,
     senko_device: str = "auto",
     free_asr_model: bool = False,
+    cohere_guard: GuardThresholds | None = None,
 ) -> tuple[dict[str, Any], Any, list[dict[str, Any]], dict[str, Any]]:
     """Run MLX Cohere + Senko and optionally free MLX ASR weights before VibeVoice."""
     repository, revision = MODELS[backend]
@@ -219,6 +224,7 @@ def run_cohere_senko_core(
             audio,
             transcript_mode=transcript_mode,
             language="zh",
+            cohere_guard=cohere_guard,
         )
         if free_asr_model:
             del model
@@ -247,6 +253,7 @@ def run_cohere_senko(
     senko_mer_cos: float | None,
     local_files_only: bool,
     senko_device: str = "auto",
+    cohere_guard: GuardThresholds | None = None,
 ) -> dict[str, Any]:
     """Run Fast Path MLX Cohere + Senko benchmark."""
     result, _, _, _ = run_cohere_senko_core(
@@ -258,6 +265,7 @@ def run_cohere_senko(
         local_files_only=local_files_only,
         senko_device=senko_device,
         free_asr_model=False,
+        cohere_guard=cohere_guard,
     )
     return result
 
@@ -270,6 +278,7 @@ def run_cohere_pyannote(
     pyannote_mode: str,
     pyannote_device: str,
     local_files_only: bool,
+    cohere_guard: GuardThresholds | None = None,
 ) -> dict[str, Any]:
     """Run MLX Cohere + pyannote community-1 benchmark."""
     repository, revision = MODELS[backend]
@@ -282,7 +291,13 @@ def run_cohere_pyannote(
     pipeline, device_used = load_pyannote_pipeline(PYANNOTE_COMMUNITY_REPO, device=pyannote_device)
     diarizer_setup_seconds = perf_counter() - t_diar_setup
 
-    asr_out = transcribe_cohere_mlx(model, audio, transcript_mode=transcript_mode, language="zh")
+    asr_out = transcribe_cohere_mlx(
+        model,
+        audio,
+        transcript_mode=transcript_mode,
+        language="zh",
+        cohere_guard=cohere_guard,
+    )
 
     t_diar = perf_counter()
     diar_out = run_pyannote_diarization(

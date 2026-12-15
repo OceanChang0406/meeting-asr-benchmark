@@ -23,7 +23,7 @@ jobs:
       - name: Syntax, CLI help, CUDA shell, and deploy checks
         run: |
           .venv/bin/python -m py_compile scripts/*.py deploy/cuda/check_env.py deploy/cuda/write_provenance.py src/**/*.py tests/*.py
-          for script in scripts/benchmark.py scripts/gpu_benchmark.py scripts/export_deploy_bundle.py scripts/score.py scripts/build_gt_reviewer.py scripts/prepare_aishell4.py deploy/cuda/check_env.py deploy/cuda/write_provenance.py; do
+          for script in scripts/benchmark.py scripts/attribute_errors.py scripts/gpu_benchmark.py scripts/export_deploy_bundle.py scripts/score.py scripts/build_gt_reviewer.py scripts/prepare_aishell4.py deploy/cuda/check_env.py deploy/cuda/write_provenance.py; do
             .venv/bin/python "$script" --help >/dev/null
           done
           for sh_script in deploy/cuda/run_gputw_benchmark.sh deploy/cuda/start_vllm_cohere.sh; do

@@ -17,6 +17,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.asr.cohere_guard import (
+    DEFAULT_MAX_CHARS_PER_SECOND,
+    DEFAULT_MAX_PHRASE_REPEAT,
+    DEFAULT_MAX_RERUN_RATIO,
+    DEFAULT_MAX_RERUN_WINDOWS,
+    DEFAULT_MAX_SAME_CHAR_RUN,
+    DEFAULT_RERUN_TIMEOUT_SECONDS,
+    GuardThresholds,
+)
 from src.eval.provenance import collect_provenance
 from src.pipeline.fast import (
     MODELS,
@@ -158,6 +167,18 @@ def build_parser(*, pre_defaults: dict[str, Any] | None = None) -> argparse.Argu
     parser.add_argument("--max-window-seconds", type=float, default=DEFAULT_MAX_WINDOW_SECONDS)
     parser.add_argument("--max-fallback-ratio", type=float, default=DEFAULT_MAX_FALLBACK_RATIO)
     parser.add_argument(
+        "--cohere-guard",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Experimental MLX Cohere repetition guard: re-run chunks stuck in repetition (off by default)",
+    )
+    parser.add_argument("--cohere-guard-max-same-char", type=int, default=DEFAULT_MAX_SAME_CHAR_RUN)
+    parser.add_argument("--cohere-guard-max-phrase-repeat", type=int, default=DEFAULT_MAX_PHRASE_REPEAT)
+    parser.add_argument("--cohere-guard-max-chars-per-second", type=float, default=DEFAULT_MAX_CHARS_PER_SECOND)
+    parser.add_argument("--cohere-guard-max-rerun-windows", type=int, default=DEFAULT_MAX_RERUN_WINDOWS)
+    parser.add_argument("--cohere-guard-max-rerun-ratio", type=float, default=DEFAULT_MAX_RERUN_RATIO)
+    parser.add_argument("--cohere-guard-rerun-timeout-seconds", type=float, default=DEFAULT_RERUN_TIMEOUT_SECONDS)
+    parser.add_argument(
         "--allow-online",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -177,6 +198,41 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, argpa
     yaml_defaults = load_yaml_defaults(known.config)
     parser = build_parser(pre_defaults=yaml_defaults)
     return parser.parse_args(argv), parser
+
+
+COHERE_GUARD_BACKENDS = ("cohere-2b-senko", "cohere-nano-senko", "cohere-2b-pyannote", "hybrid-cohere-vibevoice")
+
+
+def resolve_cohere_guard(args: argparse.Namespace, parser: argparse.ArgumentParser) -> GuardThresholds | None:
+    """Turn the CLI/YAML guard options into settings; explicit CLI flags always win over YAML defaults."""
+    if not args.cohere_guard:
+        return None
+    if args.backend not in COHERE_GUARD_BACKENDS:
+        parser.error("--cohere-guard applies only to the MLX Cohere backends: " + ", ".join(COHERE_GUARD_BACKENDS))
+    try:
+        return GuardThresholds(
+            max_same_char_run=args.cohere_guard_max_same_char,
+            max_phrase_repeat=args.cohere_guard_max_phrase_repeat,
+            max_chars_per_second=args.cohere_guard_max_chars_per_second,
+            max_rerun_windows=args.cohere_guard_max_rerun_windows,
+            max_rerun_ratio=args.cohere_guard_max_rerun_ratio,
+            rerun_timeout_seconds=args.cohere_guard_rerun_timeout_seconds,
+        ).validated()
+    except ValueError as exc:
+        parser.error(f"Invalid --cohere-guard settings: {exc}")
+
+
+def cohere_guard_effective_config(thresholds: GuardThresholds) -> dict[str, Any]:
+    """Guard keys for the recorded effective config, named after the CLI/YAML options."""
+    return {
+        "cohere_guard": True,
+        "cohere_guard_max_same_char": thresholds.max_same_char_run,
+        "cohere_guard_max_phrase_repeat": thresholds.max_phrase_repeat,
+        "cohere_guard_max_chars_per_second": thresholds.max_chars_per_second,
+        "cohere_guard_max_rerun_windows": thresholds.max_rerun_windows,
+        "cohere_guard_max_rerun_ratio": thresholds.max_rerun_ratio,
+        "cohere_guard_rerun_timeout_seconds": thresholds.rerun_timeout_seconds,
+    }
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -206,6 +262,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("This MLX VibeVoice implementation truncates audio beyond 59 minutes")
 
     local_files_only = not args.allow_online
+    cohere_guard = resolve_cohere_guard(args, parser)
     if args.backend == "vibevoice":
         result = run_vibevoice(args.audio, local_files_only=local_files_only)
     elif args.backend == "cohere-2b-pyannote":
@@ -216,6 +273,7 @@ def main(argv: list[str] | None = None) -> None:
             pyannote_mode=args.pyannote_mode,
             pyannote_device=args.pyannote_device,
             local_files_only=local_files_only,
+            cohere_guard=cohere_guard,
         )
     elif args.backend == "hybrid-cohere-vibevoice":
         result = run_hybrid_cohere_vibevoice(
@@ -233,6 +291,7 @@ def main(argv: list[str] | None = None) -> None:
             max_window_seconds=args.max_window_seconds,
             max_fallback_ratio=args.max_fallback_ratio,
             local_files_only=local_files_only,
+            cohere_guard=cohere_guard,
         )
     elif args.backend == "cohere-2b-vllm-senko":
         result = run_cohere_vllm_senko(
@@ -262,6 +321,7 @@ def main(argv: list[str] | None = None) -> None:
             senko_mer_cos=args.senko_mer_cos,
             senko_device=args.senko_device,
             local_files_only=local_files_only,
+            cohere_guard=cohere_guard,
         )
 
     # Note: on Linux ru_maxrss is in KiB while macOS reports bytes; expose raw + normalized platform note.
@@ -291,6 +351,9 @@ def main(argv: list[str] | None = None) -> None:
         "max_fallback_ratio": args.max_fallback_ratio,
         "allow_online": bool(args.allow_online),
     }
+    if cohere_guard is not None:
+        # Off keeps the recorded config identical to the published baseline.
+        effective_config.update(cohere_guard_effective_config(cohere_guard))
 
     result.update(
         backend=args.backend,
