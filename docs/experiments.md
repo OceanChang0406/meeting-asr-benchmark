@@ -77,7 +77,7 @@ Timing: `processing_seconds` is the sum of ASR, diarization and alignment second
 `scripts/gpu_benchmark.py` isolates initialization from steady-state serving throughput:
 1. **Stage 1 (`load()`)**: loads ASR and diarizer models once and records `cold_start.model_load_seconds`.
 2. **Stage 2 (`warmup_runs`)**: executes warmup inference passes (recording `first_inference_processing_seconds`) to exclude CUDA JIT/allocator warmup from measured runs.
-3. **Stage 3 (`measure_runs`)**: resets CUDA peak memory stats, starts `GpuTelemetryMonitor` (`nvidia-smi` polling), and measures warm latency statistics (`min/mean/p50/p95/p99/max`), `rtf`, and peak VRAM.
+3. **Stage 3 (`measure_runs`)**: resets CUDA peak memory stats, starts `GpuTelemetryMonitor` (`nvidia-smi` polling), and measures warm latency statistics (`min/mean/p50/p95/p99/max`), `rtf`, and peak VRAM. `warm_inference.per_run` keeps each measured run's processing seconds and `rtf`; `--save-predictions` also writes every measured run in the prediction format `scripts/score.py` accepts, so all runs can be scored, not only the last one. `resources.peak_vram_source` names the source of the peak VRAM figure.
 
 ## 2. ASR-Only vs. Serialized End-to-End Concurrency Baseline
 
@@ -87,5 +87,7 @@ Timing: `processing_seconds` is the sum of ASR, diarization and alignment second
 
 ## 3. Fail-Fast Hardware & Provenance Guards
 
-- **GPU Gate (`--require-cuda`)**: `deploy/cuda/check_env.py --require-cuda` is invoked before downloading datasets or models in Colab L4 Step 2 and by default (`REQUIRE_CUDA=1`) in `deploy/cuda/run_gputw_benchmark.sh`, ensuring diagnostic JSON (`env_check.json`) is saved even when halting on missing CUDA.
+- **GPU Gate (`--require-cuda`)**: `deploy/cuda/check_env.py --require-cuda` is invoked before downloading datasets or models in Colab L4 Steps 2, 3 and 4 and by default (`REQUIRE_CUDA=1`) in `deploy/cuda/run_gputw_benchmark.sh`, ensuring diagnostic JSON (`env_check.json`) is saved even when halting on missing CUDA. `--require-gpu "NVIDIA L4"` adds the GPU model: CUDA being available on another card also stops the run.
+- **On-GPU Check**: `scripts/gpu_benchmark.py` refuses to run a `cohere-*-cuda-senko` backend when an ASR weight sits outside CUDA or Senko does not run on CUDA, whatever device was requested or reported. The check runs right after loading, before the warmup, and leaves no summary.
+- **Data Gate**: `scripts/prepare_aishell4.py --verify-only` compares the slices on disk with the digests, durations and pairing in the published manifest. The Colab notebook rebuilds the slices and runs this check in Step 3; Step 4 repeats it against the manifest shipped in the bundle before any group is skipped or run, and never downloads.
 - **Provenance Separation**: Runtime weights revisions (`model_revisions`, e.g. Transformers `_commit_hash` or `null` when hidden behind HTTP APIs) are stored separately from the software `backend` identifier, paired with `audio_sha256`, normalized `effective_config`, `config_sha256`, and verified repo commit / `.bundle_version.json` metadata.

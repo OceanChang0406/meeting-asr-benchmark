@@ -11,6 +11,7 @@ import gc
 import json
 import math
 import os
+import re
 import resource
 import shutil
 import subprocess
@@ -44,6 +45,7 @@ from src.diarization.pyannote_runner import (
     run_pyannote_diarization,
 )
 from src.diarization.senko_runner import load_senko_diarizer, run_senko_diarization
+from src.eval.aishell4 import gt_pairing_problems
 from src.eval.metrics import (
     _turns_to_full_text,
     compute_cer,
@@ -246,6 +248,8 @@ class PersistentBenchmarkRunner:
         self._asr_rev: str | None = None
         self._diarizer: Any = None
         self._diarizer_device_used: str = ""
+        self._asr_devices: list[str] | None = None
+        self._senko_device_actual: str | None = None
         self._asr_setup_seconds = 0.0
         self._diarizer_setup_seconds = 0.0
         self.cold_load_seconds = 0.0
@@ -280,6 +284,8 @@ class PersistentBenchmarkRunner:
             self._asr_rev = transformers_revision(model)
             self._diarizer = diarizer
             self._diarizer_device_used = dev_used
+            self._asr_devices = parameter_devices(model)
+            self._senko_device_actual = getattr(diarizer, "device", None)
             self._asr_setup_seconds = t_asr
             self._diarizer_setup_seconds = t_diar
 
@@ -335,6 +341,15 @@ class PersistentBenchmarkRunner:
     @property
     def diarizer(self) -> Any:
         return self._diarizer
+
+    def device_report(self) -> dict[str, Any]:
+        """Where the loaded weights really are: ASR parameter devices and the Senko device before and after load."""
+        return {
+            "asr_parameter_devices": self._asr_devices,
+            "senko_device_requested": self.senko_device,
+            "senko_device_used": self._diarizer_device_used or None,
+            "senko_device_actual": self._senko_device_actual,
+        }
 
     def run_once(self, audio: Path, audio_duration: float) -> dict[str, Any]:
         """Execute one inference pass using already-loaded weights."""
@@ -473,6 +488,35 @@ class PersistentBenchmarkRunner:
             pass
 
 
+def parameter_devices(model: Any) -> list[str] | None:
+    """Distinct devices holding an ASR model's parameters, or None when they cannot be read."""
+    try:
+        return sorted({str(parameter.device) for parameter in model.parameters()})
+    except (AttributeError, TypeError):
+        return None
+
+
+def find_cuda_device_fallbacks(device_report: dict[str, Any]) -> list[str]:
+    """Reasons a CUDA backend is not running where its name claims; empty means it stays on the GPU."""
+    problems: list[str] = []
+    devices = device_report.get("asr_parameter_devices")
+    if not devices:
+        problems.append("ASR parameter devices could not be read")
+    else:
+        offloaded = sorted(d for d in devices if not str(d).startswith("cuda"))
+        if offloaded:
+            problems.append(f"ASR weights are offloaded to {offloaded}")
+    requested = device_report.get("senko_device_requested")
+    used = device_report.get("senko_device_used")
+    actual = device_report.get("senko_device_actual")
+    # Where Senko really runs decides, whatever was requested or reported: a CUDA backend needs it on CUDA.
+    if actual is None:
+        problems.append("Senko device could not be read")
+    elif not re.fullmatch(r"cuda(?::[0-9]+)?", str(actual)):
+        problems.append(f"Senko runs on {actual!r} (requested {requested!r}, used {used!r}), not on CUDA")
+    return problems
+
+
 def _reset_cuda_peak_memory() -> None:
     try:
         import torch
@@ -483,16 +527,114 @@ def _reset_cuda_peak_memory() -> None:
         pass
 
 
-def _read_cuda_peak_vram_bytes() -> int | None:
+def _read_cuda_peak_vram() -> tuple[int | None, str | None]:
+    """Return (peak VRAM bytes, source) for the default CUDA device, or (None, None) when unavailable."""
     try:
         import torch
 
         if torch.cuda.is_available():
-            return int(torch.cuda.max_memory_allocated())
+            return int(torch.cuda.max_memory_allocated()), "torch_max_memory_allocated"
     except ImportError:
         pass
     snap = _query_nvidia_smi_snapshot()
-    return int(snap["memory_used_bytes"]) if snap else None
+    if snap:
+        return int(snap["memory_used_bytes"]), "nvidia_smi_snapshot"
+    return None, None
+
+
+def measured_prediction(
+    result: dict[str, Any], *, backend: str, audio_name: str, duration: float, run_index: int
+) -> dict[str, Any]:
+    """One measured run in the scripts/benchmark.py JSON shape, so scripts/score.py accepts it."""
+    return {
+        **result,
+        "backend": backend,
+        "audio": audio_name,
+        "audio_seconds": round(duration, 4),
+        "rtf": float(result["processing_seconds"]) / duration,
+        "measured_run": run_index,
+    }
+
+
+# The six groups of the Colab L4 notebook: both CUDA backends on the three short slices, Nano first.
+BENCHMARK_GROUPS: tuple[tuple[str, str], ...] = (
+    ("cohere-nano-cuda-senko", "smoke_45s"),
+    ("cohere-2b-cuda-senko", "smoke_45s"),
+    ("cohere-nano-cuda-senko", "short_4m"),
+    ("cohere-2b-cuda-senko", "short_4m"),
+    ("cohere-nano-cuda-senko", "overlap_3m"),
+    ("cohere-2b-cuda-senko", "overlap_3m"),
+)
+MEASURED_RUNS = (1, 2, 3)
+
+
+def group_name(backend: str, slice_name: str) -> str:
+    """Result directory name of one group."""
+    return f"{backend.removeprefix('cohere-')}_{slice_name}"
+
+
+def group_spec(name: str) -> tuple[str, str] | None:
+    """The (backend, slice) behind a result directory name, or None for any other name."""
+    for backend, slice_name in BENCHMARK_GROUPS:
+        if group_name(backend, slice_name) == name:
+            return backend, slice_name
+    return None
+
+
+def group_status(group_dir: Path, *, backend: str, audio: str) -> tuple[str, list[str]]:
+    """Judge a result directory: "absent", "complete", or "broken" with the reasons.
+
+    Complete means summary.json parses and names this backend and audio, the measured runs are exactly
+    1, 2 and 3, and every run's summary.run<N>.json exists and carries the same audio, backend and run.
+    """
+    leftovers = sorted(path.name for path in group_dir.glob("summary*.json")) if group_dir.is_dir() else []
+    try:
+        summary = json.loads((group_dir / "summary.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if leftovers:
+            return "broken", [f"{name} exists without summary.json" for name in leftovers]
+        return "absent", []
+    except (OSError, ValueError) as exc:
+        return "broken", [f"summary.json cannot be read ({type(exc).__name__})"]
+    if not isinstance(summary, dict):
+        return "broken", ["summary.json is not a JSON object"]
+
+    problems: list[str] = []
+    for key, expected in (("backend", backend), ("audio", audio)):
+        if summary.get(key) != expected:
+            problems.append(f"summary.json names {key} {summary.get(key)!r}, expected {expected!r}")
+    timing = summary.get("warm_inference")
+    runs = timing.get("per_run") if isinstance(timing, dict) else None
+    if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
+        return "broken", [*problems, "summary.json has no warm_inference.per_run list"]
+    numbers = [run.get("run") for run in runs]
+    if any(not isinstance(number, int) or isinstance(number, bool) for number in numbers):
+        return "broken", [*problems, "measured runs are not numbered with integers"]
+    if sorted(numbers) != list(MEASURED_RUNS):
+        return "broken", [*problems, f"measured runs are {numbers}, expected {list(MEASURED_RUNS)}"]
+
+    for run in runs:
+        name = f"summary.run{run['run']}.json"
+        if run.get("prediction_file") != name:
+            problems.append(f"run {run['run']} names prediction file {run.get('prediction_file')!r}, expected {name!r}")
+            continue
+        try:
+            prediction = json.loads((group_dir / name).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            problems.append(f"{name} is missing")
+            continue
+        except (OSError, ValueError) as exc:
+            problems.append(f"{name} cannot be read ({type(exc).__name__})")
+            continue
+        if not isinstance(prediction, dict):
+            problems.append(f"{name} is not a JSON object")
+            continue
+        for key, expected in (("audio", audio), ("backend", backend), ("measured_run", run["run"])):
+            # JSON booleans and floats can compare equal to integer run IDs.
+            value = prediction.get(key)
+            if type(value) is not type(expected) or value != expected:
+                problems.append(f"{name} has {key}={value!r}, expected {expected!r}")
+    return ("broken", problems) if problems else ("complete", [])
 
 
 def _score_against_gt(result: dict[str, Any], gt_path: Path | None) -> dict[str, Any] | None:
@@ -736,6 +878,11 @@ def main() -> None:
     parser.add_argument("--max-fallback-ratio", type=float, default=DEFAULT_MAX_FALLBACK_RATIO)
     parser.add_argument("--warmup-runs", type=int, default=1)
     parser.add_argument("--measure-runs", type=int, default=3)
+    parser.add_argument(
+        "--save-predictions",
+        action="store_true",
+        help="Write every measured run next to --out as <out stem>.run<N>.json for scripts/score.py",
+    )
     parser.add_argument("--concurrency", type=int, nargs="*", default=[])
     parser.add_argument(
         "--concurrency-mode",
@@ -781,6 +928,12 @@ def main() -> None:
     if args.backend == "vibevoice" and duration > 59 * 60:
         parser.error("This MLX VibeVoice implementation truncates audio beyond 59 minutes")
 
+    if args.gt is not None:
+        # A GT built for another clip would still score; it would only be meaningless.
+        gt_data = json.loads(args.gt.read_text(encoding="utf-8"))
+        for problem in gt_pairing_problems(gt_data, audio_filename=args.audio.name, audio_seconds=duration):
+            parser.error(f"{args.gt}: {problem}")
+
     runner = PersistentBenchmarkRunner(
         backend=args.backend,
         transcript_mode=args.transcript_mode,
@@ -804,6 +957,16 @@ def main() -> None:
         # Stage 1: Cold load once
         cold_load_seconds = runner.load()
 
+        if args.backend in {"cohere-2b-cuda-senko", "cohere-nano-cuda-senko"}:
+            # device_map="auto" may offload weights to CPU; Senko may pick another device than requested.
+            devices = runner.device_report()
+            fallbacks = find_cuda_device_fallbacks(devices)
+            if fallbacks:
+                raise RuntimeError(
+                    f"{args.backend} is not running on the GPU: {'; '.join(fallbacks)} "
+                    f"(devices: {json.dumps(devices)})"
+                )
+
         # Stage 2: Warmup runs (same loaded instance, excluded from warm latency)
         first_warmup_proc = None
         for idx in range(max(0, args.warmup_runs)):
@@ -826,10 +989,44 @@ def main() -> None:
             warm_e2e_list.append(e2e)
             warm_proc_list.append(float(res["processing_seconds"]))
         warm_gpu_tel = warm_monitor.stop()
+        cuda_peak_vram, vram_source = _read_cuda_peak_vram()
+        telemetry_peak = warm_gpu_tel.get("vram_used_max_bytes")
         if args.backend == "cohere-2b-vllm-senko":
-            warm_peak_vram_bytes = warm_gpu_tel.get("vram_used_max_bytes") or _read_cuda_peak_vram_bytes()
+            # The vLLM server owns the weights; this client's torch allocator knows nothing about them.
+            warm_peak_vram_bytes = telemetry_peak or cuda_peak_vram
+            if telemetry_peak:
+                vram_source = "nvidia_smi_telemetry_max"
         else:
-            warm_peak_vram_bytes = _read_cuda_peak_vram_bytes() or warm_gpu_tel.get("vram_used_max_bytes")
+            warm_peak_vram_bytes = cuda_peak_vram or telemetry_peak
+            vram_source = vram_source or ("nvidia_smi_telemetry_max" if telemetry_peak else None)
+
+        prediction_files: list[str | None] = [None] * len(warm_results)
+        if args.save_predictions:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            for idx, res in enumerate(warm_results, start=1):
+                name = f"{args.out.stem}.run{idx}.json"
+                prediction = measured_prediction(
+                    res,
+                    backend=args.backend,
+                    audio_name=args.audio.name,
+                    duration=duration,
+                    run_index=idx,
+                )
+                (args.out.parent / name).write_text(
+                    json.dumps(prediction, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+                prediction_files[idx - 1] = name
+
+        per_run = [
+            {
+                "run": idx,
+                "processing_seconds": round(float(res["processing_seconds"]), 4),
+                "end_to_end_seconds": round(e2e, 4),
+                "rtf": round(float(res["processing_seconds"]) / duration, 4),
+                "prediction_file": prediction_files[idx - 1],
+            }
+            for idx, (res, e2e) in enumerate(zip(warm_results, warm_e2e_list), start=1)
+        ]
 
         rep = warm_results[-1]
         warm_mean_proc = mean(warm_proc_list)
@@ -896,11 +1093,16 @@ def main() -> None:
             or args.senko_device
         )
 
+        accuracy = _score_against_gt(rep, args.gt)
+        if accuracy is not None:
+            accuracy["measured_run"] = len(warm_results)
+
         payload = {
             "backend": args.backend,
             "models": rep.get("models"),
             "persistent_model_reuse": args.backend != "hybrid-cohere-vibevoice",
             "environment": env_report,
+            "devices": runner.device_report(),
             "audio": args.audio.name,
             "audio_seconds": round(duration, 4),
             "provenance": collect_provenance(
@@ -921,6 +1123,7 @@ def main() -> None:
             },
             "warm_inference": {
                 "runs": len(warm_results),
+                "per_run": per_run,
                 "processing_seconds": summarize_latencies(warm_proc_list),
                 "end_to_end_seconds": summarize_latencies(warm_e2e_list),
                 "rtf": round(warm_mean_proc / duration, 4),
@@ -931,10 +1134,11 @@ def main() -> None:
             },
             "resources": {
                 "peak_vram_bytes": warm_peak_vram_bytes,
+                "peak_vram_source": vram_source,
                 "peak_ram_bytes": peak_ram_bytes,
                 "gpu_telemetry": warm_gpu_tel,
             },
-            "accuracy": _score_against_gt(rep, args.gt),
+            "accuracy": accuracy,
             "hybrid": _extract_hybrid_telemetry(rep),
             "concurrency_sweep": concurrency_sweep,
         }
@@ -944,6 +1148,9 @@ def main() -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote GPU benchmark summary -> {args.out}")
+    for name in prediction_files:
+        if name:
+            print(f"Wrote measured run prediction -> {args.out.parent / name}")
 
 
 if __name__ == "__main__":

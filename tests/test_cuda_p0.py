@@ -1,10 +1,16 @@
 import fnmatch
+import hashlib
+import io
 import json
+import os
+import re
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 
 import yaml
@@ -450,6 +456,536 @@ class TestCudaP0Fixes(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(proc.returncode, 0)
+
+
+FAKE_COLAB_PYTHON = r"""#!/usr/bin/env bash
+# Shadow of the Colab interpreter: records each call (tab-separated, so quoted arguments stay whole) and
+# answers the way the real scripts would. Loads nothing. With REAL_PY set, the script a cell feeds on stdin
+# and the slice verifier run for real.
+{ printf 'python'; printf '\t%s' "$@"; printf '\n'; } >> "$CALL_LOG"
+if [[ -n "${REAL_PY:-}" && "$1" == "-" ]]; then
+  exec "$REAL_PY" -B - "${@:2}"
+fi
+case " $* " in
+  *"/gpu_benchmark.py "*)
+    out="" backend="" audio="" prev=""
+    for arg in "$@"; do
+      case "$prev" in --out) out="$arg";; --backend) backend="$arg";; --audio) audio="$arg";; esac
+      prev="$arg"
+    done
+    group="$(basename "$(dirname "$out")")"
+    if [[ -n "${FAIL_GROUP:-}" && "$group" == "$FAIL_GROUP" ]]; then
+      echo "simulated failure for $group" >&2
+      exit 3
+    fi
+    mkdir -p "$(dirname "$out")"
+    # What the real CLI leaves behind: summary.json and one prediction per measured run, all naming the same run
+    for n in 1 2 3; do
+      printf '{"backend": "%s", "audio": "%s", "measured_run": %d}\n' "$backend" "$(basename "$audio")" "$n" > "$(dirname "$out")/summary.run$n.json"
+    done
+    printf '{"backend": "%s", "audio": "%s", "warm_inference": {"per_run": [{"run": 1, "prediction_file": "summary.run1.json"}, {"run": 2, "prediction_file": "summary.run2.json"}, {"run": 3, "prediction_file": "summary.run3.json"}]}}\n' "$backend" "$(basename "$audio")" > "$out"
+    ;;
+  *"/check_env.py "*)
+    if [[ "${GATE_FAIL:-0}" == "1" ]]; then echo "simulated gate failure" >&2; exit 1; fi
+    ;;
+  *"--verify-only"*)
+    if [[ -n "${REAL_PY:-}" ]]; then exec "$REAL_PY" -B scripts/prepare_aishell4.py "${@:2}"; fi
+    if [[ "${VERIFY_FAIL:-0}" == "1" ]]; then echo "MISMATCH: simulated" >&2; exit 1; fi
+    ;;
+esac
+exit 0
+"""
+
+SLICES = ("smoke_45s", "short_4m", "overlap_3m")
+NOTEBOOK_GROUPS = [
+    ("cohere-nano-cuda-senko", "smoke_45s"),
+    ("cohere-2b-cuda-senko", "smoke_45s"),
+    ("cohere-nano-cuda-senko", "short_4m"),
+    ("cohere-2b-cuda-senko", "short_4m"),
+    ("cohere-nano-cuda-senko", "overlap_3m"),
+    ("cohere-2b-cuda-senko", "overlap_3m"),
+]
+GROUP_DIRS = [f"{backend.removeprefix('cohere-')}_{slice_name}" for backend, slice_name in NOTEBOOK_GROUPS]
+
+
+def _write_slice(data: Path, name: str) -> dict:
+    """One second of silence and a matching GT payload under <repo>/data/public/aishell4, as prepare_aishell4.py
+    records them; returns the manifest entry."""
+    from scripts.prepare_aishell4 import sha256_file
+    from src.eval.aishell4 import build_aishell4_gt_payload
+
+    (data / "audio").mkdir(parents=True, exist_ok=True)
+    (data / "gt").mkdir(parents=True, exist_ok=True)
+    wav = data / "audio" / f"{name}.wav"
+    with wave.open(str(wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 16000)
+    gt = data / "gt" / f"{name}_gt.json"
+    gt.write_text(
+        json.dumps(
+            build_aishell4_gt_payload(
+                slice_name=name,
+                audio_filename=wav.name,
+                duration=1.0,
+                turns=[{"start": 0.0, "end": 1.0, "speaker": "001-M", "text": "測試"}],
+                session_ids=["SYNTHETIC"],
+                channel=0,
+                window_start=0.0,
+                window_end=1.0,
+                synthetic_concat=False,
+                purpose="unit_test",
+                source_urls={},
+            ),
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "slice_name": name,
+        "wav_relpath": f"data/public/aishell4/audio/{wav.name}",
+        "wav_sha256": sha256_file(wav),
+        "gt_relpath": f"data/public/aishell4/gt/{gt.name}",
+        "gt_sha256": sha256_file(gt),
+        "audio_seconds": 1.0,
+    }
+
+
+def _notebook_cell(step_prefix: str) -> str:
+    """Source of the code cell that names its step in its first three lines (after %%bash and set -euo pipefail)."""
+    nb = json.loads((REPO_ROOT / "deploy/cuda/colab_l4_benchmark.ipynb").read_text(encoding="utf-8"))
+    cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    matches = [src for src in cells if any(line.startswith(step_prefix) for line in src.splitlines()[:3])]
+    assert len(matches) == 1, (step_prefix, len(matches))
+    return matches[0]
+
+
+def _bash_body(step_prefix: str) -> str:
+    src = _notebook_cell(step_prefix)
+    assert src.startswith("%%bash\n"), src[:40]
+    return src.split("\n", 1)[1]
+
+
+class TestColabNotebookOfflineFlow(unittest.TestCase):
+    """Shadow-runs the notebook cells with a recording stand-in for `python`; nothing is installed or downloaded."""
+
+    def _run_bash_cell(self, step_prefix: str, sandbox: Path, **env: str) -> tuple[subprocess.CompletedProcess, list[list[str]]]:
+        bin_dir = sandbox / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        (sandbox / "content").mkdir(parents=True, exist_ok=True)  # exists on Colab before any cell runs
+        (bin_dir / "python").write_text(FAKE_COLAB_PYTHON, encoding="utf-8")
+        (bin_dir / "python").chmod(0o755)
+        call_log = sandbox / "calls.log"
+        logged_before = call_log.stat().st_size if call_log.exists() else 0
+        proc = subprocess.run(
+            ["bash", "-c", _bash_body(step_prefix).replace("/content", str(sandbox / "content"))],
+            cwd=str(sandbox / "work"),
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(sandbox), "CALL_LOG": str(call_log), **env},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        with call_log.open(encoding="utf-8") as fh:  # only the calls this run added
+            fh.seek(logged_before)
+            calls = [line.rstrip("\n").split("\t") for line in fh]
+        return proc, calls
+
+    @staticmethod
+    def _groups_run(calls: list[list[str]]) -> list[tuple[str, str]]:
+        return [
+            (call[call.index("--backend") + 1], Path(call[call.index("--audio") + 1]).stem)
+            for call in calls
+            if "scripts/gpu_benchmark.py" in call
+        ]
+
+    @staticmethod
+    def _gate_calls(calls: list[list[str]]) -> list[list[str]]:
+        return [call for call in calls if "deploy/cuda/check_env.py" in call]
+
+    @staticmethod
+    def _step4_sandbox(sandbox: Path, *, with_data: bool = True) -> dict[str, str]:
+        """A stand-in for /content/ASR: the repo's scripts, src and deploy, the published manifest, and unless
+        with_data is off the three synthetic slices where Step 3 leaves them. Returns the environment that
+        lets the stand-in interpreter run the cell's own checks."""
+        repo = sandbox / "work"
+        shutil.copytree(REPO_ROOT / "scripts", repo / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        for folder in ("src", "deploy"):
+            (repo / folder).symlink_to(REPO_ROOT / folder)
+        data = repo / "data" / "public" / "aishell4"
+        entries = [_write_slice(data, name) for name in SLICES]
+        (data / "manifest.json").write_text(json.dumps({"slices": entries}), encoding="utf-8")
+        if not with_data:  # the bundle ships the manifest; without Step 3 the slices themselves are missing
+            shutil.rmtree(data / "audio")
+            shutil.rmtree(data / "gt")
+        return {"REAL_PY": sys.executable}
+
+    def test_step4_runs_six_groups_in_order_pauses_per_slice_and_resumes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            env = self._step4_sandbox(sandbox)
+            results = sandbox / "content" / "p003b"
+
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("Slice 'smoke_45s' finished. Review it with Step 5, then create", proc.stdout)
+            self.assertEqual(self._groups_run(calls), NOTEBOOK_GROUPS[:2])
+            self.assertEqual(
+                self._gate_calls(calls),
+                [[
+                    "python", "deploy/cuda/check_env.py", "--require-cuda", "--out",
+                    f"{sandbox}/content/env_check.json", "--require-gpu", "NVIDIA L4",
+                ]],
+            )
+            # The L4 check, then the three slices against the manifest shipped in the bundle, before any group
+            self.assertEqual(
+                calls[1],
+                [
+                    "python", "scripts/prepare_aishell4.py", "--verify-only",
+                    "--manifest", "data/public/aishell4/manifest.json",
+                    "--slices", "smoke_45s", "short_4m", "overlap_3m",
+                ],
+            )
+            self.assertIn("Verified 3 slice(s) against data/public/aishell4/manifest.json", proc.stdout)
+            first = next(call for call in calls if "scripts/gpu_benchmark.py" in call)
+            self.assertEqual(
+                first,
+                [
+                    "python", "scripts/gpu_benchmark.py",
+                    "--config", "configs/cuda_default.yaml",
+                    "--backend", "cohere-nano-cuda-senko",
+                    "--audio", "data/public/aishell4/audio/smoke_45s.wav",
+                    "--gt", "data/public/aishell4/gt/smoke_45s_gt.json",
+                    "--warmup-runs", "1", "--measure-runs", "3", "--save-predictions",
+                    "--out", str(results / GROUP_DIRS[0] / "summary.json"),
+                ],
+            )
+            for group in GROUP_DIRS[:2]:
+                self.assertTrue((results / group / "summary.json").is_file())
+                self.assertTrue((results / group / "run.log").is_file())
+
+            (results / "continue_after_smoke_45s").touch()
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(proc.stdout.count("already finished, skipping"), 2)
+            self.assertEqual(self._groups_run(calls), NOTEBOOK_GROUPS[2:4])
+            self.assertIn("Slice 'short_4m' finished. Review it with Step 5", proc.stdout)
+
+            (results / "continue_after_short_4m").touch()
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(self._groups_run(calls), NOTEBOOK_GROUPS[4:])
+            self.assertNotIn("finished. Review it with Step 5", proc.stdout)
+
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(self._groups_run(calls), [])
+            self.assertEqual(proc.stdout.count("already finished, skipping"), 6)
+            self.assertEqual(sorted(p.name for p in results.iterdir() if p.is_dir()), sorted(GROUP_DIRS))
+
+    def test_step4_stops_at_a_failed_group_and_resumes_without_repeating_finished_ones(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            env = self._step4_sandbox(sandbox)
+            results = sandbox / "content" / "p003b"
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, FAIL_GROUP=GROUP_DIRS[0], **env)
+            self.assertEqual(proc.returncode, 3)
+            self.assertEqual(self._groups_run(calls), NOTEBOOK_GROUPS[:1])
+            self.assertFalse((results / GROUP_DIRS[0] / "summary.json").exists())
+            self.assertIn(
+                f"simulated failure for {GROUP_DIRS[0]}",
+                (results / GROUP_DIRS[0] / "run.log").read_text(encoding="utf-8"),
+            )
+            # The failed attempt left only its log: the group is run again, not counted as finished
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(self._groups_run(calls), NOTEBOOK_GROUPS[:2])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            env = self._step4_sandbox(sandbox)
+            results = sandbox / "content" / "p003b"
+            results.mkdir(parents=True)
+            (results / "continue_after_smoke_45s").touch()
+            (results / "continue_after_short_4m").touch()
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, FAIL_GROUP=GROUP_DIRS[3], **env)
+            self.assertEqual(proc.returncode, 3)
+            self.assertEqual(self._groups_run(calls), NOTEBOOK_GROUPS[:4])
+            self.assertFalse((results / GROUP_DIRS[3] / "summary.json").exists())
+            self.assertEqual(len(list(results.glob("*/summary.json"))), 3)
+
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(self._groups_run(calls), NOTEBOOK_GROUPS[3:])
+            self.assertEqual(proc.stdout.count("already finished, skipping"), 3)
+            self.assertEqual(len(list(results.glob("*/summary.json"))), 6)
+
+    def test_step4_gate_failure_runs_no_group(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            env = self._step4_sandbox(sandbox)
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, GATE_FAIL="1", **env)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(len(calls), 1)  # the L4 check first: no verifier and no group after it
+            self.assertFalse((sandbox / "content" / "p003b").exists())
+
+    def test_step4_verifies_the_bundle_manifest_before_any_group(self):
+        # Entered directly, without the slices Step 3 would have prepared
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            env = self._step4_sandbox(sandbox, with_data=False)
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual([call[:2] for call in calls], [["python", "deploy/cuda/check_env.py"], ["python", "scripts/prepare_aishell4.py"]])
+            self.assertNotIn("--allow-online", calls[1])  # nothing is downloaded to make up for it
+            self.assertIn("MISMATCH: smoke_45s: audio file missing", proc.stdout)
+            self.assertIn("MISMATCH: overlap_3m: gt file missing", proc.stdout)
+            self.assertNotIn("already finished, skipping", proc.stdout)
+            self.assertFalse((sandbox / "content" / "p003b").exists())
+
+        # A WAV or a GT changed after the first slice: same stop, the finished groups stay as they were
+        for changed in (("audio", "smoke_45s.wav"), ("gt", "overlap_3m_gt.json")):
+            with self.subTest(changed="/".join(changed)), tempfile.TemporaryDirectory() as tmpdir:
+                sandbox = Path(tmpdir)
+                env = self._step4_sandbox(sandbox)
+                results = sandbox / "content" / "p003b"
+                proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertEqual(len(list(results.glob("*/summary.json"))), 2)
+                path = sandbox / "work" / "data" / "public" / "aishell4" / changed[0] / changed[1]
+                if path.suffix == ".wav":
+                    path.write_bytes(path.read_bytes()[:-2] + b"\xff\xff")
+                else:
+                    path.write_text(json.dumps(json.loads(path.read_text(encoding="utf-8")), indent=4), encoding="utf-8")
+                (results / "continue_after_smoke_45s").touch()
+
+                proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(len(calls), 2)  # L4 check and verifier: no group skipped or run
+                self.assertIn(f"MISMATCH: {path.stem.removesuffix('_gt')}: ", proc.stdout)
+                self.assertNotIn("already finished, skipping", proc.stdout)
+                self.assertEqual(len(list(results.glob("*/summary.json"))), 2)
+
+    def test_step4_skips_only_complete_groups_and_stops_at_a_broken_one(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            env = self._step4_sandbox(sandbox)
+            results = sandbox / "content" / "p003b"
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            (results / "continue_after_smoke_45s").touch()
+            broken = results / GROUP_DIRS[1]
+            (broken / "summary.json").write_text("{", encoding="utf-8")  # a runtime that died while writing
+            intact = {path: path.read_bytes() for path in (results / GROUP_DIRS[0]).iterdir()}
+
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(self._groups_run(calls), [])  # later groups included
+            self.assertEqual(proc.stdout.count("already finished, skipping"), 1)
+            self.assertIn(f"{GROUP_DIRS[1]} was not run: its result is incomplete or inconsistent", proc.stderr)
+            self.assertIn("summary.json cannot be read", proc.stderr)
+            self.assertIn(f"To run this group again: move {broken} out of {results}, then re-run this cell.", proc.stderr)
+            # The valid group and the broken one are both left as they are
+            self.assertEqual({path: path.read_bytes() for path in (results / GROUP_DIRS[0]).iterdir()}, intact)
+            self.assertEqual((broken / "summary.json").read_text(encoding="utf-8"), "{")
+
+            # Following the instruction: with the broken directory moved away, the group runs and the slice goes on
+            broken.rename(sandbox / "moved_away")
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(self._groups_run(calls), NOTEBOOK_GROUPS[1:4])
+
+    def test_step4_stops_at_a_prediction_that_does_not_match_its_summary(self):
+        # Run 2's prediction replaced by one from another slice and run: valid file name and backend, wrong contents
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            env = self._step4_sandbox(sandbox)
+            results = sandbox / "content" / "p003b"
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            path = results / GROUP_DIRS[1] / "summary.run2.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            path.write_text(json.dumps({**data, "audio": "short_4m.wav", "measured_run": 1}), encoding="utf-8")
+            (results / "continue_after_smoke_45s").touch()
+
+            proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(self._groups_run(calls), [])
+            self.assertIn(f"{GROUP_DIRS[1]} was not run", proc.stderr)
+            self.assertIn("summary.run2.json has audio='short_4m.wav', expected 'smoke_45s.wav'", proc.stderr)
+            self.assertIn("summary.run2.json has measured_run=1, expected 2", proc.stderr)
+            self.assertIn(f"move {results / GROUP_DIRS[1]} out of {results}, then re-run this cell.", proc.stderr)
+
+    def test_step3_gates_then_downloads_then_verifies_against_the_published_manifest(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            manifest = sandbox / "work" / "data" / "public" / "aishell4" / "manifest.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('{"published": true}\n', encoding="utf-8")
+            content = sandbox / "content"
+
+            proc, calls = self._run_bash_cell("# Step 3", sandbox)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(
+                calls,
+                [
+                    [
+                        "python", "deploy/cuda/check_env.py", "--require-cuda", "--out",
+                        f"{content}/env_check.json", "--require-gpu", "NVIDIA L4",
+                    ],
+                    ["python", "scripts/prepare_aishell4.py", "--allow-online", "--manifest", f"{content}/manifest_regenerated.json"],
+                    [
+                        "python", "scripts/prepare_aishell4.py", "--verify-only",
+                        "--manifest", f"{content}/manifest_published.json",
+                        "--slices", "smoke_45s", "short_4m", "overlap_3m",
+                    ],
+                ],
+            )
+            self.assertEqual((content / "manifest_published.json").read_text(encoding="utf-8"), '{"published": true}\n')
+
+            proc, calls = self._run_bash_cell("# Step 3", sandbox, GATE_FAIL="1")
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("--allow-online", [arg for call in calls for arg in call])  # gate first, no download
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            manifest = sandbox / "work" / "data" / "public" / "aishell4" / "manifest.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text("{}\n", encoding="utf-8")
+            proc, calls = self._run_bash_cell("# Step 3", sandbox, VERIFY_FAIL="1")
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(len(calls), 3)  # gate, download, verify: nothing follows a mismatch
+
+    def test_step2_only_installs_and_then_requires_an_l4(self):
+        body = _bash_body("# Step 2")
+        syntax = subprocess.run(["bash", "-n"], input=body, capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, msg=syntax.stderr)
+        commands = [line for line in body.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(commands[0], "set -euo pipefail")
+        installs = [line for line in commands if line.startswith("pip install")]
+        self.assertEqual(len(installs), 2)
+        self.assertIn('"transformers[torch,audio] @ git+https://github.com/huggingface/transformers"', installs[0])
+        self.assertIn('"senko[nvidia] @ git+https://github.com/narcotic-sh/senko.git"', installs[1])
+        self.assertEqual(len(commands), 5)
+        self.assertEqual(commands[-2], "pip freeze > /content/pip_freeze.txt")  # what pip resolved, commit included
+        self.assertEqual(
+            commands[-1],
+            'python deploy/cuda/check_env.py --require-cuda --out /content/env_check.json --require-gpu "NVIDIA L4"',
+        )
+
+    def test_cells_agree_on_working_directory_output_paths_and_slices(self):
+        step1, step3, step4, step5 = (_notebook_cell(f"# Step {n}") for n in (1, 3, 4, 5))
+        self.assertIn('TARGET_DIR = pathlib.Path("/content/ASR")', step1)
+        self.assertIn("os.chdir(TARGET_DIR)", step1)
+        self.assertIn('os.chdir("/content/ASR")', step5)
+        self.assertIn("out=/content/p003b", step4)
+        self.assertIn('results = root / "p003b"', step5)
+        self.assertEqual(
+            re.findall(r"run_group cohere-\S+ (\S+)", step4),
+            ["smoke_45s", "smoke_45s", "short_4m", "short_4m", "overlap_3m", "overlap_3m"],
+        )
+        self.assertEqual(re.findall(r"run_group (cohere-\S+)", step4), [backend for backend, _ in NOTEBOOK_GROUPS])
+        self.assertIn("--slices smoke_45s short_4m overlap_3m", step3.replace("\\\n  ", " "))
+        self.assertIn("--slices smoke_45s short_4m overlap_3m", step4.replace("\\\n  ", " "))
+        # One check for both cells: Step 4 asks for it through stdin, Step 5 imports it
+        self.assertIn("from scripts.gpu_benchmark import group_status", step4)
+        self.assertIn("from scripts.gpu_benchmark import group_spec, group_status", step5)
+        self.assertIn('--gt "$data/gt/${slice}_gt.json"', step4)
+        self.assertIn('_gt.json"', step5)
+        for name in ("env_check.json", "pip_freeze.txt", "manifest_published.json", "manifest_regenerated.json"):
+            self.assertIn(f'"{name}"', step5)  # everything the run recorded travels with the results
+
+
+STEP1_RUNNER = '''import io, pathlib, sys, tarfile, types
+fake = types.ModuleType("google.colab")
+fake.files = fake
+def upload():
+    data = b'{"git_commit": "' + b"c" * 40 + b'", "git_dirty": false}'
+    with tarfile.open("uploaded.tar.gz", "w:gz") as tf:
+        for name in ("ASR/scripts/gpu_benchmark.py", "ASR/.bundle_version.json"):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return {"uploaded.tar.gz": b""}
+fake.upload = upload
+pkg = types.ModuleType("google")
+pkg.colab = fake
+sys.modules["google"] = pkg
+sys.modules["google.colab"] = fake
+exec(compile(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), "cell", "exec"))
+'''
+
+
+def _make_bundle(path: Path) -> str:
+    """A real tarball holding the two files Step 1 looks for; returns its SHA-256."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = b'{"git_commit": "' + b"c" * 40 + b'", "git_dirty": false}'
+    with tarfile.open(path, "w:gz") as tf:
+        for name in ("ASR/scripts/gpu_benchmark.py", "ASR/.bundle_version.json"):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class TestColabNotebookStep1Offline(unittest.TestCase):
+    """Runs the Step 1 cell with a fake google.colab against a real two-file bundle."""
+
+    def _run(self, sandbox: Path, *, env: dict[str, str]) -> subprocess.CompletedProcess:
+        content = sandbox / "content"
+        content.mkdir(parents=True, exist_ok=True)
+        cell = sandbox / "step1.py"
+        cell.write_text(_notebook_cell("# Step 1").replace("/content", str(content)), encoding="utf-8")
+        runner = sandbox / "runner.py"
+        runner.write_text(STEP1_RUNNER, encoding="utf-8")
+        clean_env = {k: v for k, v in os.environ.items() if k not in {"ASR_REPO_URL", "ASR_BUNDLE_SHA256"}}
+        return subprocess.run(
+            [sys.executable, str(runner), str(cell)],
+            cwd=str(sandbox),
+            env={**clean_env, **env},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_step1_prints_the_digest_and_the_bundle_version(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            bundle = sandbox / "content" / "asr_deploy_bundle.tar.gz"
+            digest = _make_bundle(bundle)
+            proc = self._run(sandbox, env={})
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn(f"Bundle SHA-256: {digest}", proc.stdout)
+            self.assertIn('Code snapshot: {"git_commit": "' + "c" * 40, proc.stdout)
+            self.assertIn(f"Working directory ready: {(sandbox / 'content' / 'ASR').resolve()}", proc.stdout)
+            self.assertTrue((sandbox / "content" / "ASR" / "scripts" / "gpu_benchmark.py").is_file())
+            self.assertTrue(bundle.is_file())  # the snapshot stays for the record
+
+    def test_step1_accepts_the_accepted_digest_in_any_case_and_stops_on_another(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            digest = _make_bundle(sandbox / "content" / "asr_deploy_bundle.tar.gz")
+            proc = self._run(sandbox, env={"ASR_BUNDLE_SHA256": digest.upper()})
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertTrue((sandbox / "content" / "ASR").is_dir())
+
+            shutil.rmtree(sandbox / "content" / "ASR")
+            proc = self._run(sandbox, env={"ASR_BUNDLE_SHA256": "f" * 64})
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(f"differs from ASR_BUNDLE_SHA256={'f' * 64}", proc.stderr)
+            self.assertFalse((sandbox / "content" / "ASR").exists())  # another bundle is never unpacked
+
+    def test_step1_asks_for_the_upload_when_no_bundle_is_present(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            proc = self._run(sandbox, env={})
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("Upload asr_deploy_bundle.tar.gz", proc.stdout)
+            self.assertFalse((sandbox / "uploaded.tar.gz").exists())  # renamed to the bundle path, as the cell says
+            bundle = sandbox / "content" / "asr_deploy_bundle.tar.gz"
+            self.assertIn(f"Bundle SHA-256: {hashlib.sha256(bundle.read_bytes()).hexdigest()}", proc.stdout)
+            self.assertIn('Code snapshot: {"git_commit": "' + "c" * 40, proc.stdout)
 
 
 if __name__ == "__main__":

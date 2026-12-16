@@ -1,18 +1,39 @@
+import contextlib
+import importlib.metadata
+import io
 import json
+import os
+import platform
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
-from deploy.cuda.check_env import evaluate_gpu_compatibility, main as check_env_main
+from src.diarization.senko_runner import resolve_senko_device
+from deploy.cuda.check_env import (
+    _vcs_commit,
+    collect_env_report,
+    evaluate_gpu_compatibility,
+    main as check_env_main,
+)
 from scripts.gpu_benchmark import (
+    BENCHMARK_GROUPS,
     GpuTelemetryMonitor,
     PersistentBenchmarkRunner,
+    _read_cuda_peak_vram,
     compute_percentile,
     compute_throughput_and_cost,
+    find_cuda_device_fallbacks,
+    group_name,
+    MEASURED_RUNS,
+    group_spec,
+    group_status,
+    main as gpu_benchmark_main,
     resolve_requests_per_level,
     run_concurrency_sweep,
     summarize_latencies,
@@ -460,6 +481,848 @@ class TestGpuBenchmarkAndCudaEnv(unittest.TestCase):
             vllm_out = vllm_runner.run_once(Path("dummy.wav"), 1.0)
             vllm_runner.close()
         self.assertIsNone(vllm_out["models"]["CohereLabs/cohere-transcribe-2.0-vllm"])
+
+
+_NO_SAMPLES = {
+    "sample_count": 0,
+    "gpu_util_avg_pct": None,
+    "gpu_util_p95_pct": None,
+    "gpu_util_max_pct": None,
+    "vram_used_avg_bytes": None,
+    "vram_used_max_bytes": None,
+}
+
+
+class _NoTelemetry:
+    """Stand-in for GpuTelemetryMonitor on a machine without nvidia-smi."""
+
+    result = _NO_SAMPLES
+
+    def __init__(self, poll_interval: float = 0.5, query_fn=None) -> None:
+        pass
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> dict:
+        return dict(self.result)
+
+
+def _write_silent_wav(path: Path, *, seconds: float) -> None:
+    import wave
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * int(seconds * 16000))
+
+
+def _write_synthetic_gt(path: Path, *, seconds: float, audio_filename: str = "smoke_45s.wav") -> None:
+    from src.eval.aishell4 import build_aishell4_gt_payload
+
+    payload = build_aishell4_gt_payload(
+        slice_name="synthetic",
+        audio_filename=audio_filename,
+        duration=seconds,
+        turns=[
+            {"start": 0.0, "end": seconds / 2, "speaker": "001-M", "text": "你好"},
+            {"start": seconds / 2, "end": seconds, "speaker": "002-F", "text": "世界"},
+        ],
+        session_ids=["SYNTHETIC"],
+        channel=0,
+        window_start=0.0,
+        window_end=seconds,
+        synthetic_concat=False,
+        purpose="unit_test",
+        source_urls={},
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+class _FakeCudaStack:
+    """Offline stand-in for one CUDA backend; records every call and answers with a fixed two-speaker result."""
+
+    def __init__(
+        self,
+        *,
+        asr_devices: tuple[str, ...] = ("cuda:0",),
+        senko_device: str | None = None,
+        senko_target: str | None = None,
+        senko_unknown: bool = False,
+        fail_on_call: int | None = None,
+    ) -> None:
+        self.model = SimpleNamespace(
+            config=SimpleNamespace(_commit_hash="a" * 40),
+            parameters=lambda: iter([SimpleNamespace(device=d) for d in asr_devices]),
+        )
+        self.senko_device = senko_device
+        self.senko_target = senko_target
+        self.senko_unknown = senko_unknown
+        self.fail_on_call = fail_on_call
+        self.asr_loads: list[tuple[str, bool]] = []
+        self.senko_loads: list[str] = []
+        self.transcribes: list[tuple[str, str, str]] = []
+
+    def load_asr(self, repo: str, *, local_files_only: bool = False):
+        self.asr_loads.append((repo, local_files_only))
+        return "PROC", self.model, 1.25
+
+    def load_senko(self, *, device: str, warmup: bool, mer_cos):
+        # Like load_senko_diarizer: reports the resolved target; senko_target overrides the resolution,
+        # senko_device overrides where it really runs, senko_unknown hides the device.
+        target = self.senko_target or resolve_senko_device(device)
+        self.senko_loads.append(target)
+        diarizer = SimpleNamespace() if self.senko_unknown else SimpleNamespace(device=self.senko_device or target)
+        return diarizer, target, 0.35
+
+    def transcribe(self, processor, model, audio: Path, *, transcript_mode: str, language: str):
+        # No cohere_guard parameter on purpose: passing the MLX guard here would raise TypeError.
+        self.transcribes.append((audio.name, transcript_mode, language))
+        if self.fail_on_call == len(self.transcribes):
+            raise RuntimeError("CUDA out of memory")
+        return {
+            "text": "你好好世界",
+            "words": [
+                {"text": "你", "start": 0.1, "end": 0.4},
+                {"text": "好", "start": 0.4, "end": 0.6},
+                {"text": "好", "start": 0.6, "end": 0.9},
+                {"text": "世", "start": 1.0, "end": 1.4},
+                {"text": "界", "start": 1.4, "end": 1.8},
+            ],
+            "asr_seconds": 0.5,
+            "alignment_fallbacks": [],
+            "asr_non_punct_chars": 5,
+        }
+
+    def senko(self, diarizer, audio: Path, *, segments_mode: str):
+        return {
+            "diarization_seconds": 0.25,
+            "selected_turns": [
+                {"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"},
+                {"start": 1.0, "end": 2.0, "speaker": "SPEAKER_01"},
+            ],
+            "senko_version": "0.2.2",
+        }
+
+
+CUDA_BACKENDS = (
+    ("cohere-2b-cuda-senko", "CohereLabs/cohere-transcribe-2.0"),
+    ("cohere-nano-cuda-senko", "CohereLabs/cohere-transcribe-2.0-nano"),
+)
+
+
+def _run_cli(argv: list[str], stack: _FakeCudaStack, *, vram, telemetry) -> bool:
+    """Run scripts/gpu_benchmark.py's real main() with stand-in weights; True when the YAML let it go online."""
+    monitor = type("_Monitor", (_NoTelemetry,), {"result": telemetry})
+    with (
+            patch.object(sys, "argv", ["gpu_benchmark.py", *argv]),
+            patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}),
+            patch("scripts.gpu_benchmark.load_cohere_transformers_cuda", new=stack.load_asr),
+            patch("scripts.gpu_benchmark.load_senko_diarizer", new=stack.load_senko),
+            patch("scripts.gpu_benchmark.transcribe_cohere_transformers_cuda", new=stack.transcribe),
+            patch("scripts.gpu_benchmark.run_senko_diarization", new=stack.senko),
+            patch("scripts.gpu_benchmark.GpuTelemetryMonitor", monitor),
+            patch("scripts.gpu_benchmark._read_cuda_peak_vram", return_value=vram),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+        gpu_benchmark_main()
+        return "HF_HUB_OFFLINE" not in os.environ
+
+
+def _group_argv(backend: str, audio: Path, gt: Path, out: Path) -> list[str]:
+    """The benchmark command the notebook's Step 4 runs for one group, through the real CLI."""
+    return [
+        "--config", str(REPO_ROOT / "configs/cuda_default.yaml"),
+        "--backend", backend,
+        "--audio", str(audio),
+        "--gt", str(gt),
+        "--warmup-runs", "1",
+        "--measure-runs", "3",
+        "--save-predictions",
+        "--out", str(out),
+    ]
+
+
+def _rewrite_json(path: Path, change) -> None:
+    """Replace a JSON file with change(payload); a string result is written as is, for deliberately broken files."""
+    changed = change(json.loads(path.read_text(encoding="utf-8")))
+    path.write_text(changed if isinstance(changed, str) else json.dumps(changed), encoding="utf-8")
+
+
+def _step5_sandbox(root: Path, *, slices: tuple[str, ...] = ("smoke_45s",)) -> tuple[Path, Path]:
+    """A stand-in for /content that Step 5 needs: the repo's scripts, src and deploy, the GT of the slices, and
+    under p003b one group per (backend, slice) written by the real CLI with stand-in weights (gpu_benchmark.py
+    imports src and deploy as well). Returns (repo, results)."""
+    repo = root / "content" / "ASR"
+    shutil.copytree(REPO_ROOT / "scripts", repo / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+    for folder in ("src", "deploy"):
+        (repo / folder).symlink_to(REPO_ROOT / folder)
+    results = root / "content" / "p003b"
+    for backend, slice_name in BENCHMARK_GROUPS:
+        if slice_name not in slices:
+            continue
+        inputs = root / "inputs"
+        audio, gt = inputs / f"{slice_name}.wav", inputs / f"{slice_name}_gt.json"
+        _write_silent_wav(audio, seconds=2.0)
+        _write_synthetic_gt(gt, seconds=2.0, audio_filename=audio.name)
+        _write_synthetic_gt(repo / "data" / "public" / "aishell4" / "gt" / gt.name, seconds=2.0, audio_filename=audio.name)
+        out = results / group_name(backend, slice_name) / "summary.json"
+        _run_cli(_group_argv(backend, audio, gt, out), _FakeCudaStack(), vram=(None, None), telemetry=_NO_SAMPLES)
+    return repo, results
+
+
+STEP5_RUNNER = """import pathlib, sys, types
+fake = types.ModuleType("google.colab")
+fake.download = lambda p: pathlib.Path(sys.argv[2]).open("a").write(p + "\\n")
+fake.files = fake
+pkg = types.ModuleType("google")
+pkg.colab = fake
+sys.modules["google"] = pkg
+sys.modules["google.colab"] = fake
+exec(compile(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), "cell", "exec"))
+"""
+
+
+def _run_step5(root: Path) -> tuple[subprocess.CompletedProcess, str]:
+    """Run the Step 5 cell against a sandbox; returns the process and what it asked Colab to download."""
+    cell = root / "cell5.py"
+    cell.write_text(_code_cell_sources()[5].replace("/content", str(root / "content")), encoding="utf-8")
+    runner = root / "run_cell.py"
+    runner.write_text(STEP5_RUNNER, encoding="utf-8")
+    downloads = root / "downloads.txt"
+    downloads.unlink(missing_ok=True)
+    proc = subprocess.run(
+        [sys.executable, "-B", str(runner), str(cell), str(downloads)],
+        cwd=str(root), capture_output=True, text=True, check=False,
+    )
+    return proc, downloads.read_text(encoding="utf-8") if downloads.exists() else ""
+
+
+class TestL4PreflightOfflineRuns(unittest.TestCase):
+    """The two CUDA backends through the real CLI with mocked weights; nothing here is a hardware number."""
+
+    def _run_gpu_benchmark(self, argv: list[str], stack: _FakeCudaStack, *, vram, telemetry) -> bool:
+        return _run_cli(argv, stack, vram=vram, telemetry=telemetry)
+
+    def _group_argv(self, root: Path, backend: str, out: Path) -> list[str]:
+        return _group_argv(backend, root / "smoke_45s.wav", root / "smoke_45s_gt.json", out)
+
+    def test_cuda_backends_run_through_the_real_cli_and_score_with_the_official_scorer(self):
+        from scripts.score import main as score_main
+
+        for backend, repo in CUDA_BACKENDS:
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _write_silent_wav(root / "smoke_45s.wav", seconds=2.0)
+                _write_synthetic_gt(root / "smoke_45s_gt.json", seconds=2.0)
+                stack = _FakeCudaStack()
+                out = root / "group" / "summary.json"
+                argv = self._group_argv(root, backend, out) + ["--gpu-hourly-cost", "12.0"]
+                online = self._run_gpu_benchmark(
+                    argv, stack, vram=(3 * 1024**3, "torch_max_memory_allocated"), telemetry=_NO_SAMPLES
+                )
+
+                # cuda_default.yaml allows downloads, which is why the notebook commands carry no --allow-online.
+                self.assertTrue(online)
+                self.assertEqual(stack.asr_loads, [(repo, False)])
+                self.assertEqual(stack.senko_loads, ["cuda"])
+                # One load, then one warmup and three measured passes through the same weights.
+                self.assertEqual(len(stack.transcribes), 4)
+                self.assertEqual([t[1:] for t in stack.transcribes], [("clean", "zh")] * 4)
+
+                summary = json.loads(out.read_text(encoding="utf-8"))
+                self.assertEqual(summary["backend"], backend)
+                self.assertEqual(summary["models"], {repo: "a" * 40, "senko": "0.2.2"})
+                self.assertEqual(summary["cold_start"]["model_load_seconds"], 1.6)
+                self.assertIsNotNone(summary["cold_start"]["first_inference_processing_seconds"])
+                self.assertEqual(summary["audio"], "smoke_45s.wav")
+                self.assertEqual(summary["audio_seconds"], 2.0)
+                self.assertEqual(
+                    summary["devices"],
+                    {
+                        "asr_parameter_devices": ["cuda:0"],
+                        "senko_device_requested": "cuda",
+                        "senko_device_used": "cuda",
+                        "senko_device_actual": "cuda",
+                    },
+                )
+                self.assertEqual(summary["resources"]["peak_vram_bytes"], 3 * 1024**3)
+                self.assertEqual(summary["resources"]["peak_vram_source"], "torch_max_memory_allocated")
+
+                warm = summary["warm_inference"]
+                self.assertEqual(warm["runs"], 3)
+                runs = warm["per_run"]
+                self.assertEqual([r["run"] for r in runs], [1, 2, 3])
+                self.assertEqual([r["prediction_file"] for r in runs], [f"summary.run{i}.json" for i in (1, 2, 3)])
+                # RTF divides each run's processing seconds (ASR + diarization + alignment) by the audio seconds.
+                for r in runs:
+                    self.assertAlmostEqual(r["rtf"], r["processing_seconds"] / 2.0, places=4)
+                    self.assertGreaterEqual(r["end_to_end_seconds"], 0.0)
+                mean_proc = sum(r["processing_seconds"] for r in runs) / 3
+                self.assertAlmostEqual(warm["rtf"], mean_proc / 2.0, places=3)
+                self.assertAlmostEqual(warm["processing_seconds"]["mean"], mean_proc, places=3)
+                # Cost fields: audio hours per wall hour from the mean processing time, then NT$ per audio hour.
+                self.assertAlmostEqual(warm["audio_hours_per_wall_hour"], 2.0 / mean_proc, places=3)
+                self.assertAlmostEqual(warm["cost_per_audio_hour"], 12.0 / (2.0 / mean_proc), places=3)
+                self.assertEqual((warm["gpu_hourly_cost"], warm["currency"]), (12.0, "TWD"))
+                self.assertEqual(summary["accuracy"]["measured_run"], 3)
+
+                config = summary["provenance"]["effective_config"]
+                self.assertTrue(config["allow_online"])
+                self.assertEqual(config["senko_device"], "cuda")
+                self.assertEqual(summary["provenance"]["model_revisions"][repo], "a" * 40)
+                self.assertEqual(summary["provenance"]["runtime_versions"]["python"], platform.python_version())
+
+                predictions = []
+                for i in (1, 2, 3):
+                    pred_path = out.parent / f"summary.run{i}.json"
+                    pred = json.loads(pred_path.read_text(encoding="utf-8"))
+                    self.assertEqual((pred["backend"], pred["audio"], pred["measured_run"]), (backend, "smoke_45s.wav", i))
+                    self.assertEqual(pred["rtf"], pred["processing_seconds"] / 2.0)
+                    self.assertEqual(pred["senko_device_used"], "cuda")
+                    self.assertNotIn("cohere_guard", pred)
+                    predictions.append(pred_path)
+
+                # The official scorer accepts the saved files and reports every number the comparison needs.
+                score_out = out.parent / "score.json"
+                with (
+                    patch.object(
+                        sys,
+                        "argv",
+                        ["score.py", str(root / "smoke_45s_gt.json"), *map(str, predictions), "--collar", "0.25", "--out", str(score_out)],
+                    ),
+                    contextlib.redirect_stdout(io.StringIO()) as table,
+                ):
+                    score_main()
+                scored = json.loads(score_out.read_text(encoding="utf-8"))
+                self.assertEqual([r["file"] for r in scored["results"]], [p.name for p in predictions])
+                self.assertEqual(summary["accuracy"]["cer"], scored["results"][-1]["cer"]["cer"])
+                for row, pred_path in zip(scored["results"], predictions):
+                    pred = json.loads(pred_path.read_text(encoding="utf-8"))
+                    self.assertEqual(row["backend"], backend)
+                    self.assertEqual(row["rtf"], round(pred["rtf"], 4))
+                    self.assertEqual(row["cer"]["ref_chars"], 4)
+                    self.assertEqual(row["cer"]["insertions"], 1)
+                    self.assertEqual((row["cer"]["substitutions"], row["cer"]["deletions"]), (0, 0))
+                    self.assertAlmostEqual(row["cer"]["cer"], 0.25)
+                    self.assertAlmostEqual(row["cpcer"]["cpcer"], 0.25)
+                    self.assertEqual(row["der_collar"]["der"], 0.0)
+                    # Strict DER: the turns span 0.1-0.9 s and 1.0-1.8 s, so 0.4 s of the 2.0 s reference is missed.
+                    self.assertEqual(row["der_strict"]["der"], 0.2)
+                    self.assertEqual((row["der_strict"]["missed_rate"], row["der_strict"]["false_alarm_rate"]), (0.2, 0.0))
+                    self.assertEqual((row["ref_speakers"], row["hyp_speakers"]), (2, 2))
+                self.assertIn("| `summary.run1.json` |", table.getvalue())
+
+    def test_without_predictions_or_cost_flags_the_cli_keeps_its_old_output_shape(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_silent_wav(root / "smoke_45s.wav", seconds=2.0)
+            _write_synthetic_gt(root / "smoke_45s_gt.json", seconds=2.0)
+            out = root / "summary.json"
+            argv = [
+                "--backend", "cohere-nano-cuda-senko",
+                "--audio", str(root / "smoke_45s.wav"),
+                "--gt", str(root / "smoke_45s_gt.json"),
+                "--senko-device", "cuda",
+                "--warmup-runs", "1",
+                "--measure-runs", "2",
+                "--out", str(out),
+            ]
+            self._run_gpu_benchmark(argv, _FakeCudaStack(), vram=(None, None), telemetry=_NO_SAMPLES)
+            summary = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(
+                sorted(p.name for p in root.iterdir()), ["smoke_45s.wav", "smoke_45s_gt.json", "summary.json"]
+            )
+            self.assertEqual(summary["warm_inference"]["runs"], 2)
+            self.assertEqual([r["prediction_file"] for r in summary["warm_inference"]["per_run"]], [None, None])
+            self.assertIsNone(summary["warm_inference"]["cost_per_audio_hour"])
+            self.assertIsNone(summary["warm_inference"]["gpu_hourly_cost"])
+            self.assertIsNone(summary["resources"]["peak_vram_bytes"])
+            self.assertIsNone(summary["resources"]["peak_vram_source"])
+            self.assertFalse(summary["provenance"]["effective_config"]["allow_online"])
+
+    def test_cuda_backend_stops_before_any_inference_when_weights_are_not_on_the_gpu(self):
+        cases = {
+            "cpu_offload": (dict(asr_devices=("cuda:0", "cpu")), "offloaded to \\['cpu'\\]"),
+            "unreadable_asr_devices": (dict(asr_devices=()), "ASR parameter devices could not be read"),
+            "senko_on_cpu": (dict(senko_device="cpu"), "Senko runs on 'cpu'"),
+        }
+        for label, (kwargs, message) in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _write_silent_wav(root / "smoke_45s.wav", seconds=2.0)
+                _write_synthetic_gt(root / "smoke_45s_gt.json", seconds=2.0)
+                stack = _FakeCudaStack(**kwargs)
+                out = root / "group" / "summary.json"
+                with self.assertRaisesRegex(RuntimeError, f"cohere-nano-cuda-senko is not running on the GPU: .*{message}"):
+                    self._run_gpu_benchmark(
+                        self._group_argv(root, "cohere-nano-cuda-senko", out), stack, vram=(None, None), telemetry=_NO_SAMPLES
+                    )
+                # Loaded, then stopped: no inference, no summary, no prediction that could pass as a result.
+                self.assertEqual(len(stack.asr_loads), 1)
+                self.assertEqual(stack.transcribes, [])
+                self.assertFalse(out.parent.exists())
+
+    def test_cuda_backends_need_senko_on_cuda_whatever_was_requested(self):
+        on_gpu = {"asr_parameter_devices": ["cuda:0"]}
+        reports = [
+            ({"senko_device_requested": "cuda", "senko_device_used": "cuda", "senko_device_actual": "cuda"}, []),
+            ({"senko_device_requested": "cuda", "senko_device_used": "cpu", "senko_device_actual": "cpu"},
+             ["Senko runs on 'cpu' (requested 'cuda', used 'cpu'), not on CUDA"]),
+            ({"senko_device_requested": "auto", "senko_device_used": "cpu", "senko_device_actual": "cpu"},
+             ["Senko runs on 'cpu' (requested 'auto', used 'cpu'), not on CUDA"]),
+            ({"senko_device_requested": "cpu", "senko_device_used": "cpu", "senko_device_actual": "cpu"},
+             ["Senko runs on 'cpu' (requested 'cpu', used 'cpu'), not on CUDA"]),
+            ({"senko_device_requested": "cuda", "senko_device_used": "cuda", "senko_device_actual": "coreml"},
+             ["Senko runs on 'coreml' (requested 'cuda', used 'cuda'), not on CUDA"]),
+            ({"senko_device_requested": "cuda", "senko_device_used": "cuda", "senko_device_actual": None},
+             ["Senko device could not be read"]),
+        ]
+        for device in ("cuda:0", "cuda:12", "cuda-invalid", "cuda:", "cuda:-1", "cuda:0x"):
+            with self.subTest(device=device):
+                report = {**on_gpu, **reports[0][0], "senko_device_actual": device}
+                self.assertEqual(bool(find_cuda_device_fallbacks(report)), device not in ("cuda:0", "cuda:12"))
+        for report, expected in reports:
+            with self.subTest(report=report):
+                self.assertEqual(find_cuda_device_fallbacks({**on_gpu, **report}), expected)
+        self.assertEqual(
+            find_cuda_device_fallbacks({**on_gpu, **reports[1][0], "asr_parameter_devices": ["cuda:0", "cpu"]}),
+            ["ASR weights are offloaded to ['cpu']", *reports[1][1]],
+        )
+
+        cases = {
+            "requested cuda, loader reports cpu and Senko runs on cpu": ([], dict(senko_target="cpu", senko_device="cpu")),
+            "auto resolved to cpu": (["--senko-device", "auto"], dict(senko_target="cpu", senko_device="cpu")),
+            "explicit cpu": (["--senko-device", "cpu"], dict()),
+            "device unknown": (["--senko-device", "cuda"], dict(senko_unknown=True)),
+        }
+        for label, (extra_argv, kwargs) in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _write_silent_wav(root / "smoke_45s.wav", seconds=2.0)
+                _write_synthetic_gt(root / "smoke_45s_gt.json", seconds=2.0)
+                stack = _FakeCudaStack(**kwargs)
+                out = root / "group" / "summary.json"
+                # _group_argv sets no --senko-device, so the request comes from cuda_default.yaml (cuda).
+                argv = self._group_argv(root, "cohere-2b-cuda-senko", out) + extra_argv
+                with self.assertRaisesRegex(RuntimeError, "cohere-2b-cuda-senko is not running on the GPU: Senko"):
+                    self._run_gpu_benchmark(argv, stack, vram=(None, None), telemetry=_NO_SAMPLES)
+                self.assertEqual(len(stack.asr_loads), 1)
+                self.assertEqual(stack.transcribes, [])
+                self.assertFalse(out.parent.exists())
+
+    def test_a_failed_measured_run_leaves_no_summary_and_no_predictions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_silent_wav(root / "smoke_45s.wav", seconds=2.0)
+            _write_synthetic_gt(root / "smoke_45s_gt.json", seconds=2.0)
+            stack = _FakeCudaStack(fail_on_call=4)  # warmup and two measured passes succeed, the third fails
+            out = root / "group" / "summary.json"
+            with self.assertRaisesRegex(RuntimeError, "CUDA out of memory"):
+                self._run_gpu_benchmark(
+                    self._group_argv(root, "cohere-2b-cuda-senko", out), stack, vram=(None, None), telemetry=_NO_SAMPLES
+                )
+            self.assertEqual(len(stack.transcribes), 4)
+            self.assertFalse(out.parent.exists())
+
+    def test_cli_rejects_a_gt_built_for_another_clip_before_loading_models(self):
+        cases = {
+            "other_audio": dict(seconds=2.0, audio_filename="short_4m.wav"),
+            "other_duration": dict(seconds=3.0),
+        }
+        for label, gt_kwargs in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _write_silent_wav(root / "smoke_45s.wav", seconds=2.0)
+                _write_synthetic_gt(root / "smoke_45s_gt.json", **gt_kwargs)
+                stack = _FakeCudaStack()
+                out = root / "summary.json"
+                with (
+                    self.assertRaises(SystemExit) as ctx,
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                ):
+                    self._run_gpu_benchmark(
+                        self._group_argv(root, "cohere-2b-cuda-senko", out), stack, vram=(None, None), telemetry=_NO_SAMPLES
+                    )
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn("GT was built for 'short_4m.wav'" if label == "other_audio" else "GT covers 3.0s", err.getvalue())
+                self.assertEqual(stack.asr_loads, [])
+                self.assertFalse(out.exists())
+
+    def test_peak_vram_falls_back_to_nvidia_smi_and_names_its_source(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_silent_wav(root / "smoke_45s.wav", seconds=2.0)
+            out = root / "summary.json"
+            argv = [
+                "--backend", "cohere-2b-cuda-senko",
+                "--senko-device", "cuda",
+                "--audio", str(root / "smoke_45s.wav"),
+                "--out", str(out),
+            ]
+            telemetry = {**_NO_SAMPLES, "sample_count": 7, "vram_used_max_bytes": 111}
+            self._run_gpu_benchmark(argv, _FakeCudaStack(), vram=(None, None), telemetry=telemetry)
+            resources = json.loads(out.read_text(encoding="utf-8"))["resources"]
+            self.assertEqual((resources["peak_vram_bytes"], resources["peak_vram_source"]), (111, "nvidia_smi_telemetry_max"))
+            self.assertEqual(resources["gpu_telemetry"]["sample_count"], 7)
+
+            out.unlink()
+            self._run_gpu_benchmark(argv, _FakeCudaStack(), vram=(None, None), telemetry=_NO_SAMPLES)
+            resources = json.loads(out.read_text(encoding="utf-8"))["resources"]
+            self.assertEqual((resources["peak_vram_bytes"], resources["peak_vram_source"]), (None, None))
+
+    def test_peak_vram_reader_prefers_the_torch_allocator(self):
+        import torch
+
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "max_memory_allocated", return_value=123),
+        ):
+            self.assertEqual(_read_cuda_peak_vram(), (123, "torch_max_memory_allocated"))
+        snapshot = {"gpu_utilization_pct": 1.0, "memory_used_bytes": 456}
+        with (
+            patch.object(torch.cuda, "is_available", return_value=False),
+            patch("scripts.gpu_benchmark._query_nvidia_smi_snapshot", return_value=snapshot),
+        ):
+            self.assertEqual(_read_cuda_peak_vram(), (456, "nvidia_smi_snapshot"))
+        with (
+            patch.object(torch.cuda, "is_available", return_value=False),
+            patch("scripts.gpu_benchmark._query_nvidia_smi_snapshot", return_value=None),
+        ):
+            self.assertEqual(_read_cuda_peak_vram(), (None, None))
+
+    def test_cuda_path_carries_no_mlx_repetition_guard(self):
+        import inspect
+
+        from src.asr.cohere_vllm import transcribe_cohere_transformers_cuda
+
+        self.assertNotIn("cohere_guard", inspect.signature(transcribe_cohere_transformers_cuda).parameters)
+        source = (REPO_ROOT / "scripts/gpu_benchmark.py").read_text(encoding="utf-8")
+        self.assertNotIn("cohere_guard", source)
+        self.assertNotIn("GuardThresholds", source)
+        for argv_cell in _code_cell_sources():
+            self.assertNotIn("cohere-guard", argv_cell)
+
+    def test_check_env_require_gpu_model_gate(self):
+        cases = [
+            ({"cuda_available": True, "gpu_name": "NVIDIA L4"}, "NVIDIA L4", 0),
+            ({"cuda_available": True, "gpu_name": "NVIDIA L4"}, " nvidia l4 ", 0),
+            ({"cuda_available": True, "gpu_name": "Tesla T4"}, "NVIDIA L4", 1),
+            ({"cuda_available": True, "gpu_name": "NVIDIA L4"}, "Tesla T4", 1),
+            ({"cuda_available": True, "gpu_name": "NVIDIA A100-SXM4-40GB"}, "NVIDIA L4", 1),
+            ({"cuda_available": False, "gpu_name": None}, "NVIDIA L4", 1),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for report, required, expected_rc in cases:
+                with self.subTest(gpu=report["gpu_name"], required=required):
+                    out = Path(tmpdir) / "env_check.json"
+                    with (
+                        patch("deploy.cuda.check_env.collect_env_report", return_value=report),
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()) as err,
+                    ):
+                        rc = check_env_main(["--out", str(out), "--require-gpu", required])
+                    self.assertEqual(rc, expected_rc)
+                    # Diagnostics are saved whatever the verdict.
+                    self.assertEqual(json.loads(out.read_text(encoding="utf-8")), report)
+                    self.assertEqual(err.getvalue().startswith("ERROR:"), expected_rc == 1)
+
+    def test_env_report_records_python_and_the_commit_of_git_installed_packages(self):
+        with (
+            patch("deploy.cuda.check_env._vcs_commit", side_effect=lambda name: {"transformers": "b" * 40, "senko": "c" * 40}[name]) as commit,
+            patch("deploy.cuda.check_env._nvidia_smi_info", return_value=None),
+        ):
+            report = collect_env_report()
+        self.assertEqual(report["package_commits"], {"transformers": "b" * 40, "senko": "c" * 40})
+        self.assertEqual(report["python_version"], platform.python_version())
+        self.assertEqual(sorted(c.args[0] for c in commit.call_args_list), ["senko", "transformers"])
+
+        # Missing or malformed package metadata must not prevent the environment report.
+        direct_url = SimpleNamespace(read_text=lambda name: '{"vcs_info": {"commit_id": "' + "b" * 40 + '"}}')
+        with patch("deploy.cuda.check_env.importlib.metadata.distribution", return_value=direct_url):
+            self.assertEqual(_vcs_commit("transformers"), "b" * 40)
+        for kwargs in (
+            {"return_value": SimpleNamespace(read_text=lambda name: None)},
+            {"return_value": SimpleNamespace(read_text=lambda name: "not json")},
+            {"return_value": SimpleNamespace(read_text=lambda name: '{"dir_info": {}}')},
+            {"return_value": SimpleNamespace(read_text=lambda name: "[1, 2]")},  # JSON, but not an object
+            {"side_effect": importlib.metadata.PackageNotFoundError("transformers")},
+            {"side_effect": OSError("direct_url.json unreadable")},
+            {"return_value": SimpleNamespace(read_text=lambda name: b"\xff".decode("utf-8"))},
+            {"return_value": SimpleNamespace(read_text=lambda name: '{"vcs_info": {"commit_id": true}}')},
+            {"return_value": SimpleNamespace(read_text=lambda name: '{"vcs_info": {"commit_id": "  "}}')},
+        ):
+            with self.subTest(kwargs=list(kwargs)), patch(
+                "deploy.cuda.check_env.importlib.metadata.distribution", **kwargs
+            ):
+                self.assertIsNone(_vcs_commit("transformers"))
+
+    def test_notebook_step5_scores_the_files_the_summary_names_and_packs_one_archive(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _, results = _step5_sandbox(root)
+            proc, downloads = _run_step5(root)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            for backend, _ in CUDA_BACKENDS:
+                group = results / group_name(backend, "smoke_45s")
+                scored = json.loads((group / "score.json").read_text(encoding="utf-8"))
+                self.assertEqual([r["file"] for r in scored["results"]], ["summary.run1.json", "summary.run2.json", "summary.run3.json"])
+                self.assertEqual({r["backend"] for r in scored["results"]}, {backend})
+                self.assertTrue(all(r["cer"]["insertions"] == 1 for r in scored["results"]))
+                self.assertIn(f"{group.name}: backend={backend}", proc.stdout)
+            self.assertIn("run 3: rtf=", proc.stdout)
+            archive = root / "content" / "p003b_results.tar.gz"
+            with tarfile.open(archive, "r:gz") as tf:
+                names = tf.getnames()
+            self.assertIn("p003b/nano-cuda-senko_smoke_45s/score.json", names)
+            self.assertIn("p003b/2b-cuda-senko_smoke_45s/summary.run2.json", names)
+            self.assertEqual(downloads.strip(), str(archive))
+
+    def test_notebook_step5_scores_finished_groups_only_and_scores_again_on_request(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _, results = _step5_sandbox(root, slices=("smoke_45s", "short_4m", "overlap_3m"))
+            # Mid-run state: overlap_3m has not run, one group keeps only the log of a failed attempt, and the
+            # two pause markers of Step 4 sit next to the groups.
+            shutil.rmtree(results / group_name("cohere-nano-cuda-senko", "overlap_3m"))
+            shutil.rmtree(results / group_name("cohere-2b-cuda-senko", "overlap_3m"))
+            failed = results / group_name("cohere-2b-cuda-senko", "overlap_3m")
+            failed.mkdir()
+            (failed / "run.log").write_text("CUDA out of memory\n", encoding="utf-8")
+            for marker in ("continue_after_smoke_45s", "continue_after_short_4m"):
+                (results / marker).touch()
+
+            proc, downloads = _run_step5(root)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("Not finished, not scored: 2b-cuda-senko_overlap_3m", proc.stdout)
+            scores = sorted(results.glob("*/score.json"))
+            self.assertEqual(len(scores), 4)
+            self.assertFalse((failed / "score.json").exists())
+            archive = root / "content" / "p003b_results.tar.gz"
+            with tarfile.open(archive, "r:gz") as tf:
+                names = tf.getnames()
+            self.assertIn("p003b/nano-cuda-senko_short_4m/score.json", names)
+            self.assertIn("p003b/continue_after_smoke_45s", names)
+            self.assertEqual(downloads.strip(), str(archive))
+
+            # Step 5 may be re-run at any pause: a finished group is scored again with the same numbers.
+            first = {path: path.read_bytes() for path in scores}
+            proc, downloads = _run_step5(root)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual({path: path.read_bytes() for path in results.glob("*/score.json")}, first)
+
+    def test_notebook_step5_refuses_to_score_pack_or_download_an_inconsistent_group(self):
+        def per_run(change):
+            return lambda d: {**d, "warm_inference": {"per_run": change(d["warm_inference"]["per_run"])}}
+
+        cases = {
+            # A prediction swapped in from another slice keeps a valid file name and backend, but not its audio and run.
+            "prediction of another audio and run": (
+                lambda g: _rewrite_json(g / "summary.run2.json", lambda d: {**d, "audio": "short_4m.wav", "measured_run": 1}),
+                ["summary.run2.json has audio='short_4m.wav', expected 'smoke_45s.wav'",
+                 "summary.run2.json has measured_run=1, expected 2"],
+            ),
+            "truncated summary": (
+                lambda g: (g / "summary.json").write_text("{", encoding="utf-8"),
+                ["summary.json cannot be read"],
+            ),
+            "prediction file missing": (lambda g: (g / "summary.run2.json").unlink(), ["summary.run2.json is missing"]),
+            "prediction files without a summary": (
+                lambda g: (g / "summary.json").unlink(),
+                ["summary.run1.json exists without summary.json"],
+            ),
+            "run listed twice": (
+                lambda g: _rewrite_json(g / "summary.json", per_run(lambda runs: [runs[0], runs[0], runs[2]])),
+                ["measured runs are [1, 1, 3], expected [1, 2, 3]"],
+            ),
+            "summary names another backend": (
+                lambda g: _rewrite_json(g / "summary.json", lambda d: {**d, "backend": "cohere-nano-cuda-senko"}),
+                ["summary.json names backend 'cohere-nano-cuda-senko', expected 'cohere-2b-cuda-senko'"],
+            ),
+            "directory of another name": (
+                lambda g: g.rename(g.with_name(f"backup_{g.name}")),
+                ["Unexpected entry under"],
+            ),
+        }
+        for label, (break_result, messages) in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                repo, results = _step5_sandbox(root)
+                group = results / group_name("cohere-2b-cuda-senko", "smoke_45s")
+                break_result(group)
+                proc, downloads = _run_step5(root)
+                self.assertNotEqual(proc.returncode, 0, msg=proc.stdout)
+                named = f"backup_{group.name}" if label == "directory of another name" else group.name
+                for message in [f"{named}", *messages]:
+                    self.assertIn(message, proc.stderr)
+                if label != "directory of another name":
+                    self.assertIn(f"{group.name} holds an incomplete or inconsistent result, so nothing was scored or packed", proc.stderr)
+                    self.assertIn(f"To run this group again: move {group} out of {results}, then re-run Step 4.", proc.stderr)
+                # Nothing was scored before the refusal, and nothing was packed or downloaded.
+                self.assertEqual(list(results.rglob("score.json")), [])
+                self.assertFalse((root / "content" / "p003b_results.tar.gz").exists())
+                self.assertEqual(downloads, "")
+
+    def test_notebook_step5_needs_one_scorer_row_per_prediction(self):
+        # A stand-in for scripts/score.py: the real report, with its rows reduced or reordered.
+        stub = """import json, pathlib, runpy, sys
+args = sys.argv[1:]
+out = pathlib.Path(args[args.index("--out") + 1])
+sys.argv = ["score.py", *args]
+runpy.run_path(str(pathlib.Path(__file__).with_name("_real_score.py")), run_name="__main__")
+report = json.loads(out.read_text(encoding="utf-8"))
+report["results"] = %s
+out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\\n")
+"""
+        cases = {
+            "a row short": ('report["results"][:-1]', "scorer returned 2 row(s) for 3 prediction(s)"),
+            "rows in another order": (
+                'report["results"][::-1]',
+                "scorer returned summary.run3.json (cohere-2b-cuda-senko) for",
+            ),
+        }
+        for label, (rows, message) in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                repo, results = _step5_sandbox(root)
+                scorer = repo / "scripts" / "score.py"
+                scorer.rename(scorer.with_name("_real_score.py"))
+                scorer.write_text(stub % rows, encoding="utf-8")
+                proc, downloads = _run_step5(root)
+                self.assertNotEqual(proc.returncode, 0, msg=proc.stdout)
+                self.assertIn(f"{group_name('cohere-2b-cuda-senko', 'smoke_45s')}: {message}", proc.stderr)
+                self.assertFalse((root / "content" / "p003b_results.tar.gz").exists())
+                self.assertEqual(downloads, "")
+
+    def test_notebook_step5_stops_when_nothing_has_run_yet(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            shutil.rmtree(root)
+            _, results = _step5_sandbox(root)
+            shutil.rmtree(results)
+            proc, downloads = _run_step5(root)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("No finished group under", proc.stderr)
+            self.assertFalse((root / "content" / "p003b_results.tar.gz").exists())
+
+
+class TestGroupResultChecks(unittest.TestCase):
+    """group_status is what Step 4 skips on and Step 5 scores on; the files here are written by hand."""
+
+    backend = "cohere-2b-cuda-senko"
+
+    def _group(self, root: Path) -> Path:
+        audio = "smoke_45s.wav"
+        group = root / group_name(self.backend, "smoke_45s")
+        group.mkdir(parents=True)
+        runs = [{"run": n, "prediction_file": f"summary.run{n}.json"} for n in MEASURED_RUNS]
+        summary = {"backend": self.backend, "audio": audio, "warm_inference": {"per_run": runs}}
+        (group / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        for run in runs:
+            prediction = {"backend": self.backend, "audio": audio, "measured_run": run["run"], "text": "你好好世界"}
+            (group / run["prediction_file"]).write_text(json.dumps(prediction), encoding="utf-8")
+        return group
+
+    def status(self, group: Path) -> tuple[str, list[str]]:
+        return group_status(group, backend=self.backend, audio="smoke_45s.wav")
+
+    def test_group_names_map_to_the_backend_and_slice_of_the_notebook(self):
+        names = [group_name(backend, slice_name) for backend, slice_name in BENCHMARK_GROUPS]
+        self.assertEqual(
+            names,
+            ["nano-cuda-senko_smoke_45s", "2b-cuda-senko_smoke_45s", "nano-cuda-senko_short_4m",
+             "2b-cuda-senko_short_4m", "nano-cuda-senko_overlap_3m", "2b-cuda-senko_overlap_3m"],
+        )
+        self.assertEqual([group_spec(name) for name in names], list(BENCHMARK_GROUPS))
+        for name in ("continue_after_smoke_45s", "cohere-2b-cuda-senko_smoke_45s", "2b-cuda-senko_long_60m", "backup_2b-cuda-senko_smoke_45s"):
+            with self.subTest(name=name):
+                self.assertIsNone(group_spec(name))
+
+    def test_complete_unstarted_and_what_the_real_cli_writes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            self.assertEqual(self.status(self._group(root)), ("complete", []))
+            # Not run yet: no directory, an empty one, or one holding only the log of a failed attempt.
+            self.assertEqual(self.status(root / "never_started"), ("absent", []))
+            for leftover in (None, "run.log"):
+                empty = root / "empty"
+                empty.mkdir(exist_ok=True)
+                if leftover:
+                    (empty / leftover).touch()
+                self.assertEqual(self.status(empty), ("absent", []))
+
+            for backend, _ in CUDA_BACKENDS:
+                with self.subTest(backend=backend):
+                    inputs = root / "inputs"
+                    _write_silent_wav(inputs / "smoke_45s.wav", seconds=2.0)
+                    _write_synthetic_gt(inputs / "smoke_45s_gt.json", seconds=2.0)
+                    out = root / "run" / group_name(backend, "smoke_45s") / "summary.json"
+                    _run_cli(
+                        _group_argv(backend, inputs / "smoke_45s.wav", inputs / "smoke_45s_gt.json", out),
+                        _FakeCudaStack(), vram=(None, None), telemetry=_NO_SAMPLES,
+                    )
+                    self.assertEqual(group_status(out.parent, backend=backend, audio="smoke_45s.wav"), ("complete", []))
+
+    def test_incomplete_or_inconsistent_results_are_broken_with_the_reason(self):
+        def per_run(change):
+            return lambda d: {**d, "warm_inference": {"per_run": change(d["warm_inference"]["per_run"])}}
+
+        group = "g"
+        cases = {
+            "truncated summary": (lambda g: (g / "summary.json").write_text("{", encoding="utf-8"), "summary.json cannot be read"),
+            "summary is not an object": (lambda g: (g / "summary.json").write_text("[]", encoding="utf-8"), "summary.json is not a JSON object"),
+            "summary names another audio": (
+                lambda g: _rewrite_json(g / "summary.json", lambda d: {**d, "audio": "short_4m.wav"}),
+                "summary.json names audio 'short_4m.wav', expected 'smoke_45s.wav'",
+            ),
+            "summary lists no measured runs": (
+                lambda g: _rewrite_json(g / "summary.json", lambda d: {**d, "warm_inference": {}}),
+                "summary.json has no warm_inference.per_run list",
+            ),
+            "a measured run is missing": (
+                lambda g: _rewrite_json(g / "summary.json", per_run(lambda runs: runs[:2])),
+                "measured runs are [1, 2], expected [1, 2, 3]",
+            ),
+            "a measured run is listed twice": (
+                lambda g: _rewrite_json(g / "summary.json", per_run(lambda runs: [runs[0], runs[0], runs[2]])),
+                "measured runs are [1, 1, 3], expected [1, 2, 3]",
+            ),
+            "a run points at another prediction file": (
+                lambda g: _rewrite_json(g / "summary.json", per_run(lambda runs: [runs[0], {**runs[1], "prediction_file": "summary.run1.json"}, runs[2]])),
+                "run 2 names prediction file 'summary.run1.json', expected 'summary.run2.json'",
+            ),
+            "a prediction file is truncated": (lambda g: (g / "summary.run2.json").write_text("{", encoding="utf-8"), "summary.run2.json cannot be read"),
+            "a prediction file is not an object": (lambda g: (g / "summary.run2.json").write_text("[]", encoding="utf-8"), "summary.run2.json is not a JSON object"),
+            "boolean run id": (
+                lambda g: _rewrite_json(g / "summary.run1.json", lambda d: {**d, "measured_run": True}),
+                "summary.run1.json has measured_run=True, expected 1",
+            ),
+            "floating run id": (
+                lambda g: _rewrite_json(g / "summary.run2.json", lambda d: {**d, "measured_run": 2.0}),
+                "summary.run2.json has measured_run=2.0, expected 2",
+            ),
+            "a prediction names another backend": (
+                lambda g: _rewrite_json(g / "summary.run2.json", lambda d: {**d, "backend": "cohere-nano-cuda-senko"}),
+                "summary.run2.json has backend='cohere-nano-cuda-senko', expected 'cohere-2b-cuda-senko'",
+            ),
+            "prediction files without a summary": (lambda g: (g / "summary.json").unlink(), "summary.run1.json exists without summary.json"),
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for label, (break_result, message) in cases.items():
+                with self.subTest(case=label):
+                    directory = self._group(Path(tmpdir) / label.replace(" ", "_"))
+                    break_result(directory)
+                    status, problems = self.status(directory)
+                    self.assertEqual(status, "broken")
+                    self.assertIn(message, "\n".join(problems))
+
+
+def _code_cell_sources() -> list[str]:
+    nb = json.loads((REPO_ROOT / "deploy/cuda/colab_l4_benchmark.ipynb").read_text(encoding="utf-8"))
+    return ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
 
 
 if __name__ == "__main__":

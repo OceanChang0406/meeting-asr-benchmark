@@ -6,6 +6,7 @@ import argparse
 import importlib.metadata
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -71,6 +72,34 @@ def _pkg_version(name: str) -> str | None:
         return importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
         return None
+
+
+VCS_PACKAGES = ("transformers", "senko")
+
+
+def _vcs_commit(name: str) -> str | None:
+    """Return the commit pip recorded for a git-installed package (PEP 610 direct_url.json), if any.
+
+    A missing, unreadable or malformed record counts as not recorded.
+    """
+    try:
+        raw = importlib.metadata.distribution(name).read_text("direct_url.json")
+    except (importlib.metadata.PackageNotFoundError, OSError, UnicodeDecodeError):
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    vcs_info = data.get("vcs_info") if isinstance(data, dict) else None
+    commit = vcs_info.get("commit_id") if isinstance(vcs_info, dict) else None
+    return commit if isinstance(commit, str) and commit.strip() else None
+
+
+def gpu_name_matches(actual: str | None, required: str) -> bool:
+    """Compare GPU names case- and whitespace-insensitively."""
+    return " ".join(str(actual or "").split()).casefold() == " ".join(required.split()).casefold()
 
 
 def _nvidia_smi_info() -> dict[str, Any] | None:
@@ -158,6 +187,8 @@ def collect_env_report() -> dict[str, Any]:
         "cuda_version": cuda_ver,
         "nvidia_smi": _nvidia_smi_info(),
         "packages": packages,
+        "package_commits": {name: _vcs_commit(name) for name in VCS_PACKAGES},
+        "python_version": platform.python_version(),
         "hf_home": str(hf_home),
         "hf_home_exists": hf_home_exists,
         "disk_free_gib": disk_free_gib,
@@ -174,6 +205,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Return non-zero exit status if CUDA is unavailable (after saving diagnostics)",
     )
+    parser.add_argument(
+        "--require-gpu",
+        type=str,
+        default=None,
+        metavar="NAME",
+        help=(
+            "Also require torch to report this GPU name, e.g. 'NVIDIA L4' (case-insensitive); "
+            "implies --require-cuda"
+        ),
+    )
     args = parser.parse_args(argv)
 
     report = collect_env_report()
@@ -183,8 +224,14 @@ def main(argv: list[str] | None = None) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(rendered + "\n", encoding="utf-8")
 
-    if args.require_cuda and not report.get("cuda_available"):
+    if (args.require_cuda or args.require_gpu is not None) and not report.get("cuda_available"):
         print("ERROR: --require-cuda set, but CUDA is not available.", file=sys.stderr)
+        return 1
+    if args.require_gpu is not None and not gpu_name_matches(report.get("gpu_name"), args.require_gpu):
+        print(
+            f"ERROR: --require-gpu {args.require_gpu!r}, but torch reports {report.get('gpu_name')!r}.",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

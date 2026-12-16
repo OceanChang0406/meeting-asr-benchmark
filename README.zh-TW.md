@@ -76,7 +76,7 @@ ASR/
 │   ├── prepare_aishell4.py         # 可重現下載與切分 AISHELL-4 公開切片
 │   ├── build_gt_reviewer.py        # 單檔本機 HTML 音檔試聽／校對與 GT JSON 工具
 │   └── score.py                    # 批次計算 CER / cpCER / 區間交集 DER CLI
-└── tests/                          # 共 149 項離線單元與 Mock 測試（橫跨 9 個測試模組）
+└── tests/                          # 共 183 項離線單元與 Mock 測試（橫跨 9 個測試模組）
 ```
 
 ---
@@ -98,12 +98,13 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-預期結果：**149 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
+預期結果：**183 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
 
 ### 3. 重現公開 `AISHELL-4` 流程、環境檢查與產生乾淨部署包
 
 ```bash
-# 檢查 GPU/CPU 環境（於 GPU 節點下載前可加 --require-cuda 強制檢查）
+# 檢查 GPU/CPU 環境（於 GPU 節點下載前可加 --require-cuda 強制檢查；
+# 在 Colab 可再加 --require-gpu "NVIDIA L4"，換成其他 GPU 型號也會停止）
 .venv/bin/python deploy/cuda/check_env.py --out /tmp/env_check.json
 
 # 下載並切分 5 組公開 AISHELL-4 切片（需網際網路）

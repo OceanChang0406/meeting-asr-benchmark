@@ -272,6 +272,27 @@ def find_densest_overlap_window(
     return round(best_start, 3), round(min(total_duration, best_start + window_seconds), 3), best_stats
 
 
+DURATION_TOLERANCE_SECONDS = 0.01
+
+
+def gt_pairing_problems(
+    gt_payload: dict[str, Any], *, audio_filename: str, audio_seconds: float
+) -> list[str]:
+    """How a GT payload disagrees with the audio file it is paired with (file name and duration).
+
+    Returns an empty list when they agree or when the GT does not record the field.
+    """
+    problems: list[str] = []
+    expected_name = gt_payload.get("audio")
+    if expected_name and expected_name != audio_filename:
+        problems.append(f"GT was built for {expected_name!r}, not {audio_filename!r}")
+    expected_seconds = gt_payload.get("audio_seconds")
+    if isinstance(expected_seconds, (int, float)) and not isinstance(expected_seconds, bool):
+        if abs(float(expected_seconds) - audio_seconds) > DURATION_TOLERANCE_SECONDS:
+            problems.append(f"GT covers {expected_seconds}s of audio, which lasts {audio_seconds:.3f}s")
+    return problems
+
+
 def build_aishell4_gt_payload(
     *,
     slice_name: str,

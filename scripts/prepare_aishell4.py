@@ -23,10 +23,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.benchmark import load_dotenv
 from src.eval.aishell4 import (
+    DURATION_TOLERANCE_SECONDS,
     build_aishell4_gt_payload,
     compute_overlap_stats,
     crop_turns_to_window,
     find_densest_overlap_window,
+    gt_pairing_problems,
     parse_textgrid,
 )
 
@@ -225,6 +227,49 @@ def _rel_or_abs(path: Path) -> str:
         return str(resolved)
 
 
+def _manifest_path(rel: str) -> Path:
+    """Resolve a manifest path: absolute stays as is, relative is against REPO_ROOT."""
+    path = Path(rel)
+    return path if path.is_absolute() else REPO_ROOT / path
+
+
+def verify_slices(manifest_path: Path, slice_names: list[str]) -> list[str]:
+    """Compare slice files on disk with the manifest digests, durations and pairing.
+
+    Returns one message per problem; an empty list means every named slice is verified.
+    """
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    by_name = {entry["slice_name"]: entry for entry in manifest["slices"]}
+    problems: list[str] = []
+    for name in slice_names:
+        entry = by_name.get(name)
+        if entry is None:
+            problems.append(f"{name}: slice missing from manifest")
+            continue
+        wav_path = _manifest_path(entry["wav_relpath"])
+        gt_path = _manifest_path(entry["gt_relpath"])
+        digest_problems = []
+        for kind, path, digest_key in (("audio", wav_path, "wav_sha256"), ("gt", gt_path, "gt_sha256")):
+            if not path.is_file():
+                digest_problems.append(f"{name}: {kind} file missing")
+            elif sha256_file(path) != entry[digest_key]:
+                digest_problems.append(f"{name}: {kind} SHA-256 mismatch")
+        problems.extend(digest_problems)
+        if digest_problems:
+            continue
+
+        with wave.open(str(wav_path), "rb") as wf:
+            seconds = wf.getnframes() / float(wf.getframerate())
+        if abs(seconds - float(entry["audio_seconds"])) > DURATION_TOLERANCE_SECONDS:
+            problems.append(f"{name}: audio lasts {seconds:.3f}s, manifest says {entry['audio_seconds']}s")
+        gt_payload = json.loads(gt_path.read_text(encoding="utf-8"))
+        problems.extend(
+            f"{name}: {problem}"
+            for problem in gt_pairing_problems(gt_payload, audio_filename=wav_path.name, audio_seconds=seconds)
+        )
+    return problems
+
+
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -234,7 +279,32 @@ def main() -> None:
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--channel", type=int, default=0, help="Mic array channel index (0-7)")
     parser.add_argument("--allow-online", action="store_true", help="Download missing files from Hugging Face")
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Check existing slice files against the manifest; never downloads or writes",
+    )
+    parser.add_argument(
+        "--slices",
+        nargs="+",
+        default=None,
+        help="Slice names for --verify-only (default: every slice in the manifest)",
+    )
     args = parser.parse_args()
+
+    if args.slices is not None and not args.verify_only:
+        parser.error("--slices is only valid with --verify-only")
+    if args.verify_only:
+        names = args.slices or [
+            entry["slice_name"] for entry in json.loads(args.manifest.read_text(encoding="utf-8"))["slices"]
+        ]
+        problems = verify_slices(args.manifest, names)
+        for line in problems:
+            print(f"MISMATCH: {line}")
+        if problems:
+            raise SystemExit(1)
+        print(f"Verified {len(names)} slice(s) against {args.manifest}")
+        return
 
     sessions = download_test_metadata(args.raw_dir, allow_online=args.allow_online)
     parsed_meta: list[dict[str, Any]] = []

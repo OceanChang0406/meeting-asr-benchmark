@@ -76,7 +76,7 @@ ASR/
 │   ├── prepare_aishell4.py         # Reproducible AISHELL-4 downloader & slicer
 │   ├── build_gt_reviewer.py        # Standalone HTML audio review & Ground Truth exporter
 │   └── score.py                    # CER / cpCER / interval-intersection DER scorer
-└── tests/                          # 149 offline unit & mock tests across 9 modules
+└── tests/                          # 183 offline unit & mock tests across 9 modules
 ```
 
 ---
@@ -98,12 +98,13 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-Expected: **149 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
+Expected: **183 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
 
 ### 3. Reproduce Public `AISHELL-4` Pipeline & Check Environment
 
 ```bash
-# Verify GPU/CPU environment (add --require-cuda on GPU nodes before downloading assets)
+# Verify GPU/CPU environment (add --require-cuda on GPU nodes before downloading assets,
+# or --require-cuda --require-gpu "NVIDIA L4" on Colab so another GPU model also stops the run)
 .venv/bin/python deploy/cuda/check_env.py --out /tmp/env_check.json
 
 # Download and slice public AISHELL-4 benchmarks (requires internet)

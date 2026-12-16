@@ -99,10 +99,10 @@ With `--cohere-guard`, each of these chunks was re-run as two halves and replace
 
 | Target / Suite | Verified | Not Yet Executed |
 |---|---|---|
-| Full offline unit & mock suite (`149` tests) | **149/149 Pass** (repo root & `/tmp`) | — |
+| Full offline unit & mock suite (`183` tests) | **183/183 Pass** (repo root & `/tmp`) | — |
 | Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** ([table](#repetition-guard-opt-in)) | — |
-| `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified** | — |
-| CUDA Transformers (`cohere-*-cuda-senko`), `vLLM` HTTP, Colab L4 Notebook, `gpu_benchmark.py` | **Unit / Mock / Shell Syntax Verified** | Live NVIDIA L4 / RTX 3090 / RTX 5090 hardware runs |
+| `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; the five slices were also rebuilt offline from the downloaded source files with identical digests | — |
+| CUDA Transformers (`cohere-*-cuda-senko`), `vLLM` HTTP, Colab L4 Notebook, `gpu_benchmark.py` | **Unit / Mock / Shell Syntax Verified.** Offline: the notebook's cells run against a stand-in interpreter, both CUDA backends run through the real CLI with stand-in weights and their saved runs score with `scripts/score.py`, and the GPU-model gate (`--require-gpu`) passes an L4 and stops a T4 or a CPU runtime on a simulated GPU report | Live NVIDIA L4 / RTX 3090 / RTX 5090 hardware runs |
 | `deploy/cuda/Dockerfile` isolation & bundle contexts | **Context COPY, `.dockerignore` & tar audit verified** | Live `docker build` (requires Docker daemon) |
 | `.github/workflows/ci.yml` | [Hosted CI passed on the baseline](https://github.com/OceanChang0406/meeting-asr-benchmark/actions/runs/49129722083) | — |
 

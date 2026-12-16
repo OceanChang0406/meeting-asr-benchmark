@@ -1,14 +1,20 @@
+import contextlib
+import io
+import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from scripts.prepare_aishell4 import REPO_ROOT, _rel_or_abs
+from scripts.prepare_aishell4 import REPO_ROOT, _rel_or_abs, main as prepare_main, sha256_file, verify_slices
 
 from src.eval.aishell4 import (
     build_aishell4_gt_payload,
     clean_aishell4_text,
     compute_overlap_stats,
     crop_turns_to_window,
+    gt_pairing_problems,
     parse_rttm,
     parse_textgrid,
 )
@@ -139,6 +145,140 @@ class TestAishell4(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             ext = Path(tmpdir) / "smoke_45s.wav"
             self.assertEqual(_rel_or_abs(ext), str(ext.resolve()))
+
+    def test_gt_pairing_problems_name_the_file_and_duration_they_disagree_on(self):
+        gt = {"audio": "smoke_45s.wav", "audio_seconds": 45.0}
+        self.assertEqual(gt_pairing_problems(gt, audio_filename="smoke_45s.wav", audio_seconds=45.0), [])
+        self.assertEqual(gt_pairing_problems(gt, audio_filename="smoke_45s.wav", audio_seconds=44.99), [])
+        self.assertEqual(
+            gt_pairing_problems(gt, audio_filename="short_4m.wav", audio_seconds=45.0),
+            ["GT was built for 'smoke_45s.wav', not 'short_4m.wav'"],
+        )
+        self.assertEqual(
+            gt_pairing_problems(gt, audio_filename="smoke_45s.wav", audio_seconds=44.9),
+            ["GT covers 45.0s of audio, which lasts 44.900s"],
+        )
+        self.assertEqual(
+            gt_pairing_problems(gt, audio_filename="short_4m.wav", audio_seconds=44.9),
+            ["GT was built for 'smoke_45s.wav', not 'short_4m.wav'", "GT covers 45.0s of audio, which lasts 44.900s"],
+        )
+        # A GT that records neither field, or a boolean where a duration belongs, has nothing to check.
+        self.assertEqual(gt_pairing_problems({"turns": []}, audio_filename="x.wav", audio_seconds=1.0), [])
+        self.assertEqual(gt_pairing_problems({"audio_seconds": True}, audio_filename="x.wav", audio_seconds=1.0), [])
+
+    def test_verify_slices_reports_each_mismatch_without_cascading(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            entry = _write_slice_fixture(root, "smoke")
+            manifest = root / "manifest.json"
+
+            _write_manifest(manifest, [entry])
+            self.assertEqual(verify_slices(manifest, ["smoke"]), [])
+
+            _write_manifest(manifest, [entry], audio_seconds=2.0)
+            self.assertEqual(verify_slices(manifest, ["smoke"]), ["smoke: audio lasts 1.000s, manifest says 2.0s"])
+
+            _write_manifest(manifest, [entry], gt_audio="other.wav")
+            self.assertEqual(verify_slices(manifest, ["smoke"]), ["smoke: GT was built for 'other.wav', not 'smoke.wav'"])
+
+            # Every scenario starts from intact files on disk.
+            _write_slice_fixture(root, "smoke")
+            _write_manifest(manifest, [entry])
+            wav = Path(entry["wav_relpath"])
+            wav.write_bytes(wav.read_bytes()[:-2] + b"\xff\xff")
+            self.assertEqual(verify_slices(manifest, ["smoke"]), ["smoke: audio SHA-256 mismatch"])
+
+            _write_slice_fixture(root, "smoke")
+            Path(entry["gt_relpath"]).unlink()
+            self.assertEqual(verify_slices(manifest, ["smoke"]), ["smoke: gt file missing"])
+
+            _write_slice_fixture(root, "smoke")
+            _write_manifest(manifest, [entry])
+            self.assertEqual(verify_slices(manifest, ["smoke", "overlap"]), ["overlap: slice missing from manifest"])
+
+    def test_verify_only_cli_never_downloads_and_exits_non_zero_on_a_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            entry = _write_slice_fixture(repo / "data" / "public" / "aishell4", "smoke")
+            # The published manifest stores paths relative to the repository root.
+            entry["wav_relpath"] = "data/public/aishell4/smoke.wav"
+            entry["gt_relpath"] = "data/public/aishell4/smoke_gt.json"
+            manifest = repo / "manifest.json"
+            _write_manifest(manifest, [entry])
+
+            def run(*argv: str) -> str:
+                with (
+                    patch("scripts.prepare_aishell4.download_test_metadata", side_effect=AssertionError("downloaded")),
+                    patch("scripts.prepare_aishell4.download_session_flac", side_effect=AssertionError("downloaded")),
+                    patch("scripts.prepare_aishell4.REPO_ROOT", repo),
+                    patch.object(sys, "argv", ["prepare_aishell4.py", *argv]),
+                    contextlib.redirect_stdout(io.StringIO()) as out,
+                ):
+                    prepare_main()
+                return out.getvalue()
+
+            self.assertIn("Verified 1 slice(s)", run("--verify-only", "--manifest", str(manifest), "--slices", "smoke"))
+            (repo / entry["gt_relpath"]).unlink()
+            with self.assertRaises(SystemExit) as ctx:
+                run("--verify-only", "--manifest", str(manifest), "--slices", "smoke")
+            self.assertEqual(ctx.exception.code, 1)
+            with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stderr(io.StringIO()):
+                run("--slices", "smoke")  # --slices means nothing without --verify-only
+            self.assertEqual(ctx.exception.code, 2)
+
+
+def _write_manifest(path: Path, entries: list[dict], **override) -> None:
+    """Write a manifest; keyword overrides give the first slice entry a wrong value, as a stale manifest would."""
+    first = dict(entries[0])
+    if "gt_audio" in override:
+        gt_path = Path(first["gt_relpath"])
+        gt_payload = json.loads(gt_path.read_text(encoding="utf-8"))
+        gt_payload["audio"] = override["gt_audio"]
+        gt_path.write_text(json.dumps(gt_payload, ensure_ascii=False), encoding="utf-8")
+        first["gt_sha256"] = sha256_file(gt_path)
+    first.update({key: value for key, value in override.items() if key in first})
+    path.write_text(json.dumps({"slices": [first, *entries[1:]]}, ensure_ascii=False), encoding="utf-8")
+
+
+def _write_slice_fixture(root: Path, name: str) -> dict:
+    """One second of silence, a matching GT payload and their digests, recorded the way prepare_aishell4.py does."""
+    import wave
+
+    root.mkdir(parents=True, exist_ok=True)
+    wav = root / f"{name}.wav"
+    with wave.open(str(wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 16000)
+    gt = root / f"{name}_gt.json"
+    gt.write_text(
+        json.dumps(
+            build_aishell4_gt_payload(
+                slice_name=name,
+                audio_filename=wav.name,
+                duration=1.0,
+                turns=[{"start": 0.0, "end": 1.0, "speaker": "001-M", "text": "測試"}],
+                session_ids=["SYNTHETIC"],
+                channel=0,
+                window_start=0.0,
+                window_end=1.0,
+                synthetic_concat=False,
+                purpose="unit_test",
+                source_urls={},
+            ),
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "slice_name": name,
+        "wav_relpath": str(wav),
+        "wav_sha256": sha256_file(wav),
+        "gt_relpath": str(gt),
+        "gt_sha256": sha256_file(gt),
+        "audio_seconds": 1.0,
+    }
 
 
 if __name__ == "__main__":
