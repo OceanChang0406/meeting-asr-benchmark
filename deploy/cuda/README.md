@@ -8,12 +8,12 @@ This directory contains reproducible Docker, environment-check, Colab, and GPU s
 
 ## 1. Backend Support Matrix
 
-> Status reflects current implementation and local verification. Apple Silicon figures come from the 15 published runs in [docs/benchmarks.md](../../docs/benchmarks.md). Real NVIDIA GPU throughput and accuracy numbers await Colab L4 / GPU hardware execution (P2 backends remain planned).
+> Status reflects current implementation, offline tests, and Colab L4 execution. Apple Silicon figures come from the 15 published runs in [docs/benchmarks.md](../../docs/benchmarks.md). NVIDIA L4 measurements cover all 5 AISHELL-4 slices (`smoke_45s`, `short_4m`, `overlap_3m`, `medium_25m`, and synthetic `long_60m_synthetic`; see [NVIDIA L4 CUDA benchmarks](../../docs/benchmarks.md#nvidia-l4-cuda-benchmarks)). Live `vLLM`, RTX 3090, RTX 5090, and P2 backends remain pending.
 
 | Backend | Apple Silicon Status | CUDA Code Implemented | Unit / Mock Verified | NVIDIA Hardware Verified |
 | --- | --- | :---: | :---: | --- |
-| `cohere-2b-senko` / `cohere-2b-cuda-senko` | `✅` (AISHELL-4, 5 slices) | ✅ | ✅ | Pending (Colab L4 first) |
-| `cohere-nano-senko` / `cohere-nano-cuda-senko` | `✅` (AISHELL-4, 4 slices) | ✅ | ✅ | Pending (Colab L4) |
+| `cohere-2b-senko` / `cohere-2b-cuda-senko` | `✅` (AISHELL-4, 5 slices) | ✅ *(with `--cohere-guard` & `micro-batch 16`)* | ✅ | **✅ Colab L4** *(5 AISHELL-4 slices)* |
+| `cohere-nano-senko` / `cohere-nano-cuda-senko` | `✅` (AISHELL-4, 4 slices) | ✅ *(with `--cohere-guard` & `micro-batch 16`)* | ✅ | **✅ Colab L4** *(5 AISHELL-4 slices)* |
 | `cohere-2b-pyannote` | `✅` (AISHELL-4, 2 slices) | Partial (`pyannote` supports CUDA; ASR is MLX) | ✅ | Pending |
 | `cohere-2b-vllm-senko` | — | ✅ (HTTP client + `start_vllm_cohere.sh`) | ✅ (Mock + Shell check) | Pending (RTX 3090 / vLLM) |
 | `vibevoice` (`VibeVoice 4-bit / BF16`) | `✅` (AISHELL-4, 2 slices) | Planned (P2) | — | Not started |
@@ -21,10 +21,10 @@ This directory contains reproducible Docker, environment-check, Colab, and GPU s
 
 ## 2. Hardware & Software Compatibility Matrix
 
-| Platform | GPU / VRAM | Compute Cap | Recommended Base Stack | Primary Target Role *(Unverified)* |
+| Platform | GPU / VRAM | Compute Cap | Recommended Base Stack | Role & Verification Status |
 | --- | --- | :---: | --- | --- |
-| **Google Colab L4** | L4 24 GB | `sm_89` | CUDA 12.4+, PyTorch >= 2.5 | Target: single-file CUDA baselines |
-| **GPUTW RTX 3090** | RTX 3090 24 GB | `sm_86` | `nvidia/cuda:12.4.1-runtime-ubuntu22.04`, PyTorch >= 2.5 | Target: automation & `vLLM` concurrency sweep |
+| **Google Colab L4** | L4 24 GB | `sm_89` | CUDA 12.9, PyTorch `2.8.0+cu129` | Verified: 5 AISHELL-4 slices (`micro-batch 16` + `--cohere-guard`) |
+| **GPUTW RTX 3090** | RTX 3090 24 GB | `sm_86` | `nvidia/cuda:12.4.1-runtime-ubuntu22.04`, PyTorch >= 2.5 | Target *(unverified)*: automation & `vLLM` concurrency sweep |
 | **GPUTW RTX 5090** | RTX 5090 32 GB | `sm_120` | `nvidia/cuda:12.8.0-devel-ubuntu22.04`, CUDA >= 12.8, PyTorch >= 2.7, `TORCH_CUDA_ARCH_LIST=12.0` | Target *(unverified)*: native BF16 VibeVoice long-audio / FP8 |
 
 ---
@@ -32,8 +32,9 @@ This directory contains reproducible Docker, environment-check, Colab, and GPU s
 ## 3. Official Model & Runtime Specifications (with Verifiable Sources)
 
 1. **Cohere Transcribe 2 2B CUDA** (`CohereLabs/cohere-transcribe-2.0` — [HF Model Card](https://huggingface.co/CohereLabs/cohere-transcribe-2.0))
-   * Requires Hugging Face `transformers` main branch + `apply_transcription_request(..., transcript_mode=...)` + `generate(..., return_alignment_logits=True)` + `decode(..., audio_chunk_index=...)` + `align_word_timestamps(transcripts, alignment_logits, attention_mask, language=..., audio_chunk_index=...)`, returning `[{"chunks": [{"text": ..., "timestamp": (start, end)}]}]` (~10 ms alignment head precision).
-   * CLI backend: `cohere-2b-cuda-senko` (code implemented + mock-verified; live CUDA pending).
+   * Verified on Colab L4 (`transformers 5.28.0.dev0`, `torch.bfloat16`) using `apply_transcription_request(..., transcript_mode=...)` + `generate(..., return_alignment_logits=True)` + `decode(..., audio_chunk_index=...)` + `align_word_timestamps(transcripts, alignment_logits, attention_mask, language=..., audio_chunk_index=...)`, returning `[{"chunks": [{"text": ..., "timestamp": (start, end)}]}]` (~10 ms alignment head precision).
+   * Supports opt-in `--cohere-guard` (cutting `overlap_3m` 2B CER from `32.28%` to `26.35%`) and automatic chunk micro-batching (`DEFAULT_CUDA_CHUNK_BATCH_SIZE = 16` in `src/asr/cohere_vllm.py`) to avoid cuDNN `canUse32BitIndexMath` overflows in `F.conv2d` on 60-minute audio (`111` chunks) while capping 2B peak Torch VRAM around `5.806 GiB`.
+   * CLI backend: `cohere-2b-cuda-senko` (verified on Colab L4; live RTX 3090/5090 pending).
 2. **Cohere Transcribe 2 Nano CUDA** (`CohereLabs/cohere-transcribe-2.0-nano`)
    * Same Transformers API, lighter 450M footprint; CLI backend: `cohere-nano-cuda-senko`.
 3. **Senko CUDA (`CAM++`)** ([narcotic-sh/senko](https://github.com/narcotic-sh/senko))
@@ -61,14 +62,14 @@ The notebook installs with `pip` into the Colab runtime; it does not use `uv.loc
 | `transformers`, `senko` | Git commits at install time (`packages.*` version strings, `package_commits.*` from pip's `direct_url.json`, or `null` when unavailable, unreadable or missing a nonblank string ID, and the `name @ git+URL@commit` lines of `pip_freeze.txt`) | Resolved at run time, recorded |
 | `accelerate`, `pyannote-audio`, `huggingface-hub` and every transitive package | Latest releases satisfying the specs (`packages.*` and `pip_freeze.txt`) | Resolved at run time, recorded |
 | Model IDs | `CohereLabs/cohere-transcribe-2.0` and `CohereLabs/cohere-transcribe-2.0-nano` in `COHERE_CUDA_MODELS` (`src/asr/cohere_vllm.py`), mapped to the two backends in `MODELS` (`src/pipeline/fast.py`) | Fixed in the repository |
-| Model revision | Not pinned: `from_pretrained(model_id)` takes the model repository's default branch. The resolved commit is read back from `model.config._commit_hash` into `models` and `provenance.model_revisions` | Resolved at run time, recorded |
+| Model revision | Not pinned: `from_pretrained(model_id)` takes the model repository's default branch. When `model.config._commit_hash` is `None` (observed on L4 `transformers 5.28.0.dev0`), `transformers_revision()` resolves the local cache snapshot commit (`snapshot_download(..., local_files_only=True)`, validated as 40 hex chars) into `models` and `provenance.model_revisions` | Resolved at run time, recorded |
 | Senko weights | Shipped inside the `senko` package (`senko/models`, a TorchScript CAM++ and a pyannote segmentation checkpoint); no Hub download. `SENKO_MODEL_DIR` can point elsewhere | Fixed by the installed commit |
 | Model cache | `HF_HOME`, else `~/.cache/huggingface`. On Colab it is ephemeral and refilled on each new runtime; `check_env.py` records the path and the free disk space | Run time |
 | Benchmark settings | `configs/cuda_default.yaml`: clean transcripts, merged Senko segments, `mer_cos = 0.81`, Senko on `cuda`, `allow_online: true` | Fixed in the repository |
 | Data | `scripts/prepare_aishell4.py` rebuilds the slices from `AISHELL/AISHELL-4`; `--verify-only` compares their SHA-256 digests, durations and pairing with the published `manifest.json` | Digests fixed in the repository |
 | GPU model | `check_env.py --require-gpu "NVIDIA L4"` compares the name PyTorch reports, case-insensitively | Expected name to be confirmed on hardware |
 
-Not yet exercised on hardware: the `transformers` default branch still exposing the Cohere API above, `senko[nvidia]` building and running on `sm_89` with the weights the package ships, both models fitting the 24 GB card, and the exact device names.
+Observed on Colab L4 (`sm_89`): `transformers 5.28.0.dev0` (`142d60f16f83571a1704572afc3d257931da55d0`), `senko 0.1.0` (`1bcb09041bfa170b4a5a4b0af92f66eff76204d5`), and `pyannote-audio 3.4.0` (downgraded from `>=4.0` by `senko[nvidia]`'s dependency resolution) ran with both 2B and Nano on CUDA (`cuda:0` / `senko cuda`). Live multi-run `25m`/`60m` latency variance, `vLLM` concurrency on RTX 3090, and `sm_120` execution on RTX 5090 remain to be exercised.
 
 ---
 
@@ -141,7 +142,7 @@ bash deploy/cuda/run_gputw_benchmark.sh /vault/asr_results/run_01 \
 * **Sample Count & Statistical Limits**: `--requests-per-level 0` defaults to `max(32, 4 * concurrency)` (so 16 concurrency sends 64 requests). Even with 64 requests, `P99` covers the slowest 1–2 requests; increase `--requests-per-level 128` for final production SLA curves.
 * **Continuous GPU Telemetry (`GpuTelemetryMonitor`)**: Polls `nvidia-smi` every `0.5s` in a background daemon thread during measurement and each concurrency level, reporting `sample_count`, `gpu_util_avg_pct`, `gpu_util_p95_pct`, `gpu_util_max_pct`, `vram_used_avg_bytes`, and `vram_used_max_bytes`.
 * **Cost Formula**: `audio_hours_per_wall_hour = (audio_seconds * succeeded_requests) / wall_clock_seconds`; `cost_per_audio_hour = gpu_hourly_cost / audio_hours_per_wall_hour` (reported in `--currency`, e.g., `TWD/hr` on GPUTW).
-* **Provenance Tracking**: Records `provenance` (`git_commit`, `git_dirty`, `benchmark_timestamp_utc`, `audio_sha256`, `effective_config`, `config_sha256`, `model_revisions`, `runtime_versions`, `platform`, `device`) with automatic `.bundle_version.json` fallback when running inside exported bundles without `.git/`. CUDA Transformers resolves the weights commit from the loaded model config (recording `null` when unavailable, e.g., remote vLLM servers), separate from the execution `backend` field.
+* **Provenance Tracking**: Records `provenance` (`git_commit`, `git_dirty`, `benchmark_timestamp_utc`, `audio_sha256`, `effective_config`, `config_sha256`, `model_revisions`, `runtime_versions`, `platform`, `device`) with automatic `.bundle_version.json` fallback when running inside exported bundles without `.git/`. CUDA Transformers reads `model.config._commit_hash` or falls back to local cache snapshot resolution (`local_files_only=True`, validated 40-char SHA; recording `null` when unavailable, e.g., remote vLLM servers), separate from the execution `backend` field.
 * **Stays on the GPU or stops**: For the two `*-cuda-senko` backends the run ends with an error, before any inference and without a summary, when an ASR weight is not on CUDA (`device_map="auto"` may offload to CPU) or Senko does not run on CUDA, whatever device was requested or reported. Senko must report `cuda` or `cuda:<nonnegative integer>`. A mismatch reports the requested, loader-resolved and actual devices. The summary's `devices` block records what was found.
 * **Per-run results**: `warm_inference.per_run` lists every measured run's `processing_seconds`, `end_to_end_seconds` and `rtf` (processing seconds divided by the WAV's audio seconds). `--save-predictions` also writes each measured run next to the summary as `<summary stem>.run<N>.json`, in the shape `scripts/benchmark.py` writes, so `scripts/score.py` scores every run. `accuracy` in the summary covers the last measured run only (`accuracy.measured_run`). A failed run writes no summary and no predictions.
 * **Peak VRAM and its source**: `resources.peak_vram_source` says whether `peak_vram_bytes` is PyTorch's allocator peak since the reset before the measured runs (`torch_max_memory_allocated`; it excludes the CUDA context and non-PyTorch allocations), a single `nvidia-smi` snapshot, or the maximum of the `nvidia-smi` telemetry (`nvidia_smi_telemetry_max`, which for the vLLM backend is the only source that sees the server).

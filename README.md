@@ -2,7 +2,7 @@
 
 [English](./README.md) | [繁體中文](./README.zh-TW.md)
 
-A reproducible multi-speaker Automatic Speech Recognition (ASR) and Speaker Diarization benchmarking suite built for **Apple Silicon (MLX + CoreML)** with modular **NVIDIA CUDA / vLLM** deployment scaffolding, CJK UTF-8 word alignment fixes, standardized `CER` / `cpCER` / interval-intersection `DER` scoring, an experimental overlap-triggered hybrid router, an opt-in repetition guard for the MLX Cohere backends, and a public `AISHELL-4` benchmark pipeline.
+A reproducible multi-speaker Automatic Speech Recognition (ASR) and Speaker Diarization benchmarking suite built for **Apple Silicon (MLX + CoreML)** and **NVIDIA CUDA / vLLM**, featuring CJK UTF-8 word alignment fixes, standardized `CER` / `cpCER` / interval-intersection `DER` scoring, an experimental overlap-triggered hybrid router, an opt-in repetition guard for MLX and CUDA Cohere backends, automatic CUDA chunk micro-batching (`16` chunks/batch) for hour-long recordings, and a public `AISHELL-4` benchmark pipeline.
 
 ---
 
@@ -26,7 +26,7 @@ flowchart TD
 
 ## Capabilities & Verification Status
 
-> **Hardware coverage** — 15 measured runs across five AISHELL-4 slices on Apple M4. NVIDIA CUDA, Colab L4 and vLLM still await hardware validation.
+> **Hardware coverage** — 15 measured runs across five AISHELL-4 slices on Apple M4, plus live **NVIDIA L4 (Colab)** validation across all 5 AISHELL-4 slices (unguarded baseline + `--cohere-guard` + `micro-batch 16` through `60 m`). Live `vLLM` / RTX 3090 concurrency and RTX 5090 still await hardware execution.
 
 | Backend | Components | Implementation & Tests | Hardware Status |
 |---|---|---|---|
@@ -35,8 +35,8 @@ flowchart TD
 | `cohere-2b-senko` | Cohere 2B 6-bit MLX + Senko | Implemented & unit-tested | Measured on M4 (5 slices) |
 | `cohere-2b-pyannote` | Cohere 2B 6-bit MLX + pyannote | Implemented & unit-tested *(gated HF login)* | Measured on M4 (2 slices) |
 | `hybrid-cohere-vibevoice` | `cohere-2b-senko` + pyannote + VibeVoice + CAM++ | **Experimental** *(hallucination & adoption guards)* | Measured on M4 (2 slices) |
-| `cohere-2b-cuda-senko` | `CohereLabs/cohere-transcribe-2.0` + Senko | Implemented & mock-tested *(warm loop + provenance)* | **Awaiting Colab L4 / NVIDIA GPU** |
-| `cohere-nano-cuda-senko` | `CohereLabs/cohere-transcribe-2.0-nano` + Senko | Implemented & mock-tested | **Awaiting Colab L4 / NVIDIA GPU** |
+| `cohere-2b-cuda-senko` | `CohereLabs/cohere-transcribe-2.0` + Senko | Implemented & unit-tested *(guard + micro-batch 16 + SHA fallback)* | **Measured on NVIDIA L4 (5 slices)** |
+| `cohere-nano-cuda-senko` | `CohereLabs/cohere-transcribe-2.0-nano` + Senko | Implemented & unit-tested *(guard + micro-batch 16 + SHA fallback)* | **Measured on NVIDIA L4 (5 slices)** |
 | `cohere-2b-vllm-senko` | vLLM OpenAI HTTP + Senko | Client, launcher & concurrency mock-tested | **Awaiting GPU / vLLM Server** |
 
 ---
@@ -56,7 +56,7 @@ ASR/
 ├── docs/                           # architecture.md, benchmarks.md, experiments.md, roadmap.md
 ├── configs/
 │   ├── m4_default.yaml             # Apple M4 default runtime config (overridable via CLI)
-│   └── cuda_default.yaml           # NVIDIA CUDA / vLLM default config (interface defaults; awaiting GPU tests)
+│   └── cuda_default.yaml           # NVIDIA CUDA / vLLM default config (verified on Colab L4 for CUDA backends)
 ├── data/
 │   └── public/aishell4/
 │       └── manifest.json           # 5 public AISHELL-4 test slices & SHA-256 checksums
@@ -76,7 +76,7 @@ ASR/
 │   ├── prepare_aishell4.py         # Reproducible AISHELL-4 downloader & slicer
 │   ├── build_gt_reviewer.py        # Standalone HTML audio review & Ground Truth exporter
 │   └── score.py                    # CER / cpCER / interval-intersection DER scorer
-└── tests/                          # 183 offline unit & mock tests across 9 modules
+└── tests/                          # 194 offline unit & mock tests across 9 modules
 ```
 
 ---
@@ -98,7 +98,7 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-Expected: **183 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
+Expected: **194 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
 
 ### 3. Reproduce Public `AISHELL-4` Pipeline & Check Environment
 
@@ -116,7 +116,7 @@ Expected: **183 tests** pass (`OK`). All CLI/pipeline modules import cleanly on 
   --allow-online --overwrite
 .venv/bin/python scripts/score.py data/public/aishell4/gt/smoke_45s_gt.json /tmp/smoke_45s_pred.json
 
-# Optional: opt-in repetition guard for the MLX Cohere backends (adds a "cohere_guard" report)
+# Optional: opt-in repetition guard for MLX & CUDA Cohere backends (adds a "cohere_guard" report)
 .venv/bin/python scripts/benchmark.py --config configs/m4_default.yaml \
   cohere-2b-senko data/public/aishell4/audio/overlap_3m.wav /tmp/overlap_3m_guard.json \
   --allow-online --overwrite --cohere-guard
@@ -149,7 +149,9 @@ Apple M4 (32 GB), Cohere 6-bit + Senko. One run per configuration. Processing ex
 
 The 60-minute input joins two meetings for stress testing only. Several slices share source audio, so avoid pooling their accuracy scores.
 
-[All 15 results and limitations](./docs/benchmarks.md) include pyannote, VibeVoice and Hybrid, plus the [opt-in repetition guard](./docs/benchmarks.md#repetition-guard-opt-in) measured against the same baseline. [Reproduce the runs](./docs/experiments.md) locally. The report publishes aggregate metrics only.
+**NVIDIA L4 (CUDA `bfloat16`, summary)**: On Colab L4, `--cohere-guard` fixed the `overlap_3m` 2B repetition loop (`32.28% → 26.35%` CER, `38.50% → 32.00%` cpCER, `100 → 37` insertions) with zero regression on `short_4m`. Chunk micro-batching (`max_chunks_per_batch=16`) lowered 25-minute 2B peak Torch VRAM by `35.8%` (`9.043` to `5.805 GiB`) and prevented `canUse32BitIndexMath` crashes in `F.conv2d` on `long_60m_synthetic` (`73.18 s`, `49.2×` real time, `5.806 GiB` Torch VRAM).
+
+[All 15 M4 runs, full NVIDIA L4 tables, and limitations](./docs/benchmarks.md) cover pyannote, VibeVoice, Hybrid, and both [M4](./docs/benchmarks.md#repetition-guard-opt-in) and [CUDA L4](./docs/benchmarks.md#cuda-repetition-guard-opt-in) repetition guards. [Reproduce the runs](./docs/experiments.md) locally. The report publishes aggregate metrics only.
 
 ---
 

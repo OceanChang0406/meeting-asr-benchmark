@@ -41,9 +41,9 @@ for slice in smoke_45s short_4m overlap_3m medium_25m long_60m_synthetic; do
 done
 ```
 
-### Opt-in repetition guard for the MLX Cohere backends
+### Opt-in repetition guard for the MLX and CUDA Cohere backends
 
-mlx-audio decodes each chunk of at most 35 seconds greedily with a 1024-token budget. On rare chunks the decoder falls into a repetition loop: one character until the budget is exhausted, or a short phrase many times in a row. An exhausted budget and the CTC fallback do not always occur together: only the single-character case needed the fallback. `--cohere-guard` re-runs only such chunks, with the same model and decode settings, as two sample-exact halves that together cover the chunk. A chunk is replaced only when both halves and the joined result pass every check: the words carry the ASR text, the timestamps stay inside the window, neither half nor the joined text shows a strong repetition or two auxiliary signals, and the window stayed within its time budget. Otherwise the original chunk is kept and flagged for review. Nothing is truncated or deleted.
+`mlx-audio` (max 35 s chunks, 1024-token budget) and Hugging Face Transformers CUDA (`max_length=512`, `DEFAULT_CUDA_CHUNK_BATCH_SIZE = 16` micro-batches) decode greedily per chunk. On rare chunks the decoder falls into a repetition loop: one character until the budget is exhausted, or a short phrase many times in a row. An exhausted budget and the CTC fallback do not always occur together. `--cohere-guard` (supported on both `scripts/benchmark.py` and `scripts/gpu_benchmark.py` for MLX and `cohere-*-cuda-senko` backends) re-runs only such chunks, with the same model and decode settings, as two sample-exact halves that together cover the chunk. A chunk is replaced only when both halves and the joined result pass every check: the words carry the ASR text, the timestamps stay inside the window, neither half nor the joined text shows a strong repetition or two auxiliary signals, and the window stayed within its time budget. Otherwise the original chunk is kept and flagged for review. Nothing is truncated or deleted.
 
 ```bash
 # Paired run with the guard on (the control run is the same command without --cohere-guard)
@@ -72,6 +72,30 @@ One strong signal, or two auxiliary signals together, schedules a re-run. Every 
 
 Timing: `processing_seconds` is the sum of ASR, diarization and alignment seconds, and `rtf` divides it by the audio seconds. With the guard on, `asr_seconds` contains the whole guard stage once: the sub-inferences (`seconds.rerun_*`) and the rest of the stage (`seconds.guard_overhead`: re-reading the audio, scanning the chunks, validating and splicing). `seconds.guard_total` is their sum and is not added on top. Model loading stays in `setup_seconds`. [Results](benchmarks.md#repetition-guard-opt-in).
 
+## NVIDIA L4 CUDA evaluation
+
+The [Colab L4 runs](benchmarks.md#nvidia-l4-cuda-benchmarks) use [CUDA defaults](../configs/cuda_default.yaml), `--senko-device cuda`, and the [AISHELL-4 manifest](../data/public/aishell4/manifest.json).
+
+| Component | Recorded L4 configuration |
+|---|---|
+| GPU / Driver / CUDA | `NVIDIA L4` (`sm_89`, `22.03 GiB`), driver `580.82.07`, CUDA `12.9` |
+| Python / PyTorch | Python `3.12.3`, `torch 2.8.0+cu129` (`bfloat16`), `accelerate 1.16.0` |
+| `transformers` | `5.28.0.dev0` @ `142d60f16f83571a1704572afc3d257931da55d0` (chunk micro-batch size `16`) |
+| Cohere 2B | `CohereLabs/cohere-transcribe-2.0` @ `e7a14c47621a0b2f905fe22e42f601ac0e218201`, clean |
+| Cohere Nano | `CohereLabs/cohere-transcribe-2.0-nano` @ `d99838e261282b5198596c33d7a106ca66230ff0`, clean |
+| Senko | `0.1.0` @ `1bcb09041bfa170b4a5a4b0af92f66eff76204d5`, CUDA, merged segments, `mer_cos=0.81` |
+
+```bash
+# Warm persistent L4 run with --cohere-guard and per-run saved predictions
+python scripts/gpu_benchmark.py --config configs/cuda_default.yaml \
+  --backend cohere-2b-cuda-senko \
+  --audio data/public/aishell4/audio/overlap_3m.wav \
+  --gt data/public/aishell4/gt/overlap_3m_gt.json \
+  --senko-device cuda --warmup-runs 1 --measure-runs 3 \
+  --save-predictions --cohere-guard \
+  --out /tmp/overlap_3m_2b_guard.json
+```
+
 ## 1. Separating Cold Model Load from Warm Inference
 
 `scripts/gpu_benchmark.py` isolates initialization from steady-state serving throughput:
@@ -90,4 +114,4 @@ Timing: `processing_seconds` is the sum of ASR, diarization and alignment second
 - **GPU Gate (`--require-cuda`)**: `deploy/cuda/check_env.py --require-cuda` is invoked before downloading datasets or models in Colab L4 Steps 2, 3 and 4 and by default (`REQUIRE_CUDA=1`) in `deploy/cuda/run_gputw_benchmark.sh`, ensuring diagnostic JSON (`env_check.json`) is saved even when halting on missing CUDA. `--require-gpu "NVIDIA L4"` adds the GPU model: CUDA being available on another card also stops the run.
 - **On-GPU Check**: `scripts/gpu_benchmark.py` refuses to run a `cohere-*-cuda-senko` backend when an ASR weight sits outside CUDA or Senko does not run on CUDA, whatever device was requested or reported. The check runs right after loading, before the warmup, and leaves no summary.
 - **Data Gate**: `scripts/prepare_aishell4.py --verify-only` compares the slices on disk with the digests, durations and pairing in the published manifest. The Colab notebook rebuilds the slices and runs this check in Step 3; Step 4 repeats it against the manifest shipped in the bundle before any group is skipped or run, and never downloads.
-- **Provenance Separation**: Runtime weights revisions (`model_revisions`, e.g. Transformers `_commit_hash` or `null` when hidden behind HTTP APIs) are stored separately from the software `backend` identifier, paired with `audio_sha256`, normalized `effective_config`, `config_sha256`, and verified repo commit / `.bundle_version.json` metadata.
+- **Provenance Separation**: Runtime weights revisions (`model_revisions`, read from `model.config._commit_hash` or resolved locally via `snapshot_download(..., local_files_only=True)` when `model.config._name_or_path` maps to a 40-char Hugging Face cache snapshot, or `null` when unavailable such as behind HTTP APIs) are stored separately from the software `backend` identifier, paired with `audio_sha256`, normalized `effective_config`, `config_sha256`, and verified repo commit / `.bundle_version.json` metadata.

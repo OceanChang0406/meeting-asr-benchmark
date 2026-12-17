@@ -2,7 +2,7 @@
 
 [English](./README.md) | [繁體中文](./README.zh-TW.md)
 
-本專案是一套可重現的多語者語音辨識（ASR）與語者分離（Speaker Diarization）評測架構，支援 **Apple Silicon（MLX + CoreML）** 與模組化 **NVIDIA CUDA / vLLM** 部署工具，包含中文 CJK UTF-8 對齊修補、`CER` / `cpCER` / 時間區間交集 `DER` 計分器、實驗性重疊觸發雙速混合分流、MLX Cohere 後端的選用重複生成防護，以及公開 `AISHELL-4` 測試集管線。
+本專案是一套可重現的多語者語音辨識（ASR）與語者分離（Speaker Diarization）評測架構，同時支援 **Apple Silicon（MLX + CoreML）** 與 **NVIDIA CUDA / vLLM**，包含中文 CJK UTF-8 對齊修補、`CER` / `cpCER` / 時間區間交集 `DER` 計分器、實驗性重疊觸發雙速混合分流、適用於 MLX 與 CUDA Cohere 後端的選用重複生成防護、針對長音檔的 CUDA chunk micro-batching（每批 16 chunks），以及公開 `AISHELL-4` 測試集管線。
 
 ---
 
@@ -26,7 +26,7 @@ flowchart TD
 
 ## 功能與驗證狀態
 
-> **實測範圍**　Apple M4 已完成 AISHELL-4 五個切片、共 15 組實測。NVIDIA CUDA、Colab L4 與 vLLM 仍待實機驗證。
+> **實測範圍**　Apple M4 已完成 AISHELL-4 五個切片、共 15 組實測；**NVIDIA L4（Colab）** 已完成全部 5 個 AISHELL-4 切片實測（含無防護基準、`--cohere-guard` 與 `micro-batch 16` 至 60 分鐘）。`vLLM` 併發壓測與 RTX 3090 / RTX 5090 仍待實機驗證。
 
 | 後端名稱 | 組成元件 | 實作與測試狀態 | 硬體實測狀態 |
 |---|---|---|---|
@@ -35,8 +35,8 @@ flowchart TD
 | `cohere-2b-senko` | Cohere 2B 6-bit MLX + Senko | 已實作並通過離線測試 | M4 實測 5 個切片 |
 | `cohere-2b-pyannote` | Cohere 2B 6-bit MLX + pyannote | 已實作並通過離線測試 *（需 HF 授權）* | M4 實測 2 個切片 |
 | `hybrid-cohere-vibevoice` | `cohere-2b-senko` + pyannote + VibeVoice + CAM++ | **實驗性功能** *（含幻覺防護與採用率指標）* | M4 實測 2 個切片 |
-| `cohere-2b-cuda-senko` | `CohereLabs/cohere-transcribe-2.0` + Senko | 已實作並通過 Mock 測試 *（常駐暖機 + 追溯）* | **待 Colab L4 / NVIDIA GPU 實測** |
-| `cohere-nano-cuda-senko` | `CohereLabs/cohere-transcribe-2.0-nano` + Senko | 已實作並通過 Mock 測試 | **待 Colab L4 / NVIDIA GPU 實測** |
+| `cohere-2b-cuda-senko` | `CohereLabs/cohere-transcribe-2.0` + Senko | 已實作並通過單元測試 *（Guard + Micro-batch 16 + SHA 解析）* | **NVIDIA L4 實測 5 個切片** |
+| `cohere-nano-cuda-senko` | `CohereLabs/cohere-transcribe-2.0-nano` + Senko | 已實作並通過單元測試 *（Guard + Micro-batch 16 + SHA 解析）* | **NVIDIA L4 實測 5 個切片** |
 | `cohere-2b-vllm-senko` | vLLM OpenAI HTTP + Senko | 用戶端、啟動腳本與併發壓測已通過 Mock 測試 | **待 GPU / vLLM 伺服器實測** |
 
 ---
@@ -46,7 +46,7 @@ flowchart TD
 ```text
 ASR/
 ├── .env.example                    # HF 快取路徑設定範本（嚴禁提交真實 .env）
-├── .dockerignore                   # 預設全拒 (`*`) 並僅放行經審核的公開檔案與 `.bundle_version.json`
+├── .dockerignore                   # 預設全拒 (*) 並僅放行經審核的公開檔案與 .bundle_version.json
 ├── pyproject.toml                  # Python 3.12 相依（Darwin 條件標記 + 選用 [cuda] extra）
 ├── uv.lock
 ├── CONTRIBUTING.md
@@ -56,7 +56,7 @@ ASR/
 ├── docs/                           # architecture.md, benchmarks.md, experiments.md, roadmap.md
 ├── configs/
 │   ├── m4_default.yaml             # Apple M4 預設推論設定（支援 CLI 覆寫）
-│   └── cuda_default.yaml           # NVIDIA CUDA / vLLM 預設設定（待實機驗證）
+│   └── cuda_default.yaml           # NVIDIA CUDA / vLLM 預設設定（CUDA 後端已於 Colab L4 實測）
 ├── data/
 │   └── public/aishell4/
 │       └── manifest.json           # 5 組公開 AISHELL-4 測試切片與 SHA-256 checksum
@@ -69,14 +69,14 @@ ASR/
 │   ├── pipeline/                   # fast.py, hybrid.py
 │   └── eval/                       # metrics.py, attribution.py, aishell4.py, provenance.py
 ├── scripts/
-│   ├── benchmark.py                # 統一跨平台 CLI（支援 `--config` YAML 覆寫）
+│   ├── benchmark.py                # 統一跨平台 CLI（支援 --config YAML 覆寫）
 │   ├── attribute_errors.py          # 依時間區間歸因編輯錯誤的診斷工具（僅輸出統計數字）
 │   ├── gpu_benchmark.py            # CUDA / vLLM 常駐暖機、ASR-only / E2E 併發壓測與版本追溯
 │   ├── export_deploy_bundle.py     # Tracked 交集乾淨部署包產生器（去除 UID/GID 與符號連結）
 │   ├── prepare_aishell4.py         # 可重現下載與切分 AISHELL-4 公開切片
 │   ├── build_gt_reviewer.py        # 單檔本機 HTML 音檔試聽／校對與 GT JSON 工具
 │   └── score.py                    # 批次計算 CER / cpCER / 區間交集 DER CLI
-└── tests/                          # 共 183 項離線單元與 Mock 測試（橫跨 9 個測試模組）
+└── tests/                          # 共 194 項離線單元與 Mock 測試（橫跨 9 個測試模組）
 ```
 
 ---
@@ -98,7 +98,7 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-預期結果：**183 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
+預期結果：**194 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
 
 ### 3. 重現公開 `AISHELL-4` 流程、環境檢查與產生乾淨部署包
 
@@ -116,7 +116,7 @@ root="$(git rev-parse --show-toplevel)"
   --allow-online --overwrite
 .venv/bin/python scripts/score.py data/public/aishell4/gt/smoke_45s_gt.json /tmp/smoke_45s_pred.json
 
-# 選用：MLX Cohere 後端的重複生成防護（輸出會多一個 "cohere_guard" 報告）
+# 選用：MLX 與 CUDA Cohere 後端的重複生成防護（輸出會多一個 "cohere_guard" 報告）
 .venv/bin/python scripts/benchmark.py --config configs/m4_default.yaml \
   cohere-2b-senko data/public/aishell4/audio/overlap_3m.wav /tmp/overlap_3m_guard.json \
   --allow-online --overwrite --cohere-guard
@@ -149,7 +149,9 @@ Apple M4（32 GB），Cohere 6-bit + Senko。每組執行一次，處理時間�
 
 60 分鐘為兩場會議串接的壓力測試，僅用於觀察長音訊處理。部分切片共用音源，請勿合併計算平均準確率。
 
-[完整 15 組結果與限制](./docs/benchmarks.md) 包含 pyannote、VibeVoice 和 Hybrid，以及同一基準下量測的[選用重複生成防護](./docs/benchmarks.md#repetition-guard-opt-in)。[重現步驟](./docs/experiments.md) 可在本機產生預測與評分。公開報告只列彙總數據。
+**NVIDIA L4（CUDA `bfloat16` 摘要）**：在 Colab L4 上，啟用 `--cohere-guard` 修復了 `overlap_3m` 2B 的重複迴圈（CER `32.28% → 26.35%`、cpCER `38.50% → 32.00%`、插入錯誤 `100 → 37`），且在 `short_4m` 零退化；導入 chunk micro-batching（每批 16 chunks）後，25 分鐘 2B 峰值 Torch 顯存降低 `35.8%`（`9.043 → 5.805 GiB`），並排除 60 分鐘 `F.conv2d` 的 `canUse32BitIndexMath` 崩潰（2B 耗時 `73.18 s`、即時倍率 `49.2×`、Torch 顯存 `5.806 GiB`）。
+
+[完整 15 組 M4 結果、NVIDIA L4 實測數據與限制](./docs/benchmarks.md) 包含 pyannote、VibeVoice、Hybrid，以及同一基準下量測的 [M4](./docs/benchmarks.md#repetition-guard-opt-in) 與 [CUDA L4](./docs/benchmarks.md#cuda-repetition-guard-opt-in) 選用重複生成防護。[重現步驟](./docs/experiments.md) 可在本機產生預測與評分。公開報告只列彙總數據。
 
 ---
 

@@ -1,8 +1,8 @@
-# AISHELL-4 benchmarks on Apple M4
+# AISHELL-4 benchmarks on Apple M4 and NVIDIA L4
 
 [English](../README.md) · [繁體中文](../README.zh-TW.md) · [Run the experiment](experiments.md) · [Slice manifest](../data/public/aishell4/manifest.json)
 
-On the 25-minute meeting, 2B made 297 fewer character edits than Nano, at a cost of 27.30 additional seconds. On the high-overlap clip, Nano had the lowest CER and VibeVoice had the lowest speaker-attributed error (cpCER). Every run returned fewer speaker labels than the reference.
+On the 25-minute meeting on M4, 2B made 297 fewer character edits than Nano, at a cost of 27.30 additional seconds. On the high-overlap clip, Nano had the lowest CER and VibeVoice had the lowest speaker-attributed error (cpCER). Every run returned fewer speaker labels than the reference. On NVIDIA L4 (CUDA `bfloat16`), opt-in `--cohere-guard` cut 2B `overlap_3m` CER from `32.28%` to `26.35%`, and chunk micro-batching (`max_chunks_per_batch=16`) lowered 25-minute 2B peak Torch VRAM by `35.8%` (`9.043` to `5.805 GiB`) and unlocked 60-minute inference at `49.2×` real time (`73.18 s`).
 
 ## Reading the results
 
@@ -68,7 +68,7 @@ Both runs completed. Peak MLX memory was 0.85 GiB for Nano and 2.40 GiB for 2B. 
 
 ## Repetition guard (opt-in)
 
-The tables above were produced with the guard off. Three chunks in two slices contain decoder repetition, of three different kinds. In `long_60m_synthetic`, one 31.7 s chunk of the 2B run repeated a single character 637 times after the decoder used its whole 1024-token budget, and the alignment fallback then spread the text across the chunk. 827 of that run's 1,259 insertions fall inside this window. In `overlap_3m`, one 30.7 s chunk of the 2B run repeated a two-character phrase 42 times without exhausting the budget or needing the fallback. 65 of that run's 94 insertions fall inside this window; the run has 61 more insertions than the Nano run on the same slice (94 vs 33), and outside the window both have 29. The Nano run of `long_60m_synthetic` repeated a phrase 34 times in one 30.0 s chunk, also without exhausting the budget. [`scripts/attribute_errors.py`](experiments.md#opt-in-repetition-guard-for-the-mlx-cohere-backends) replays the scorer's edit path to locate such errors. It refuses to attribute anything when the replayed counts differ from the scorer.
+The tables above were produced with the guard off. Three chunks in two slices contain decoder repetition, of three different kinds. In `long_60m_synthetic`, one 31.7 s chunk of the 2B run repeated a single character 637 times after the decoder used its whole 1024-token budget, and the alignment fallback then spread the text across the chunk. 827 of that run's 1,259 insertions fall inside this window. In `overlap_3m`, one 30.7 s chunk of the 2B run repeated a two-character phrase 42 times without exhausting the budget or needing the fallback. 65 of that run's 94 insertions fall inside this window; the run has 61 more insertions than the Nano run on the same slice (94 vs 33), and outside the window both have 29. The Nano run of `long_60m_synthetic` repeated a phrase 34 times in one 30.0 s chunk, also without exhausting the budget. [`scripts/attribute_errors.py`](experiments.md#opt-in-repetition-guard-for-the-mlx-and-cuda-cohere-backends) replays the scorer's edit path to locate such errors. It refuses to attribute anything when the replayed counts differ from the scorer.
 
 With `--cohere-guard`, each of these chunks was re-run as two halves and replaced, because both halves and the joined text decoded without repetition. Paired runs use the settings above: one run with the guard off and one with it on. Five of the 13 paired runs triggered: the three chunks above, with the `overlap_3m` chunk occurring in three backends that share the 2B transcription.
 
@@ -93,18 +93,77 @@ With `--cohere-guard`, each of these chunks was re-run as two halves and replace
 
 - In the paired runs the two sub-inferences took 0.47 s to 1.24 s per triggered run. The rest of the guard stage took at most 0.04 s in the eight runs that re-ran nothing and 0.11 s on the hour-long 2B run.
 - Hybrid keeps its own VibeVoice step. Its CER fell by the same 6.49 points as 2B + Senko and stayed 3.25 points above it, as in the baseline.
-- The signals read the recognized text, so a regularly patterned string such as a code read aloud can trigger a re-run. When the joined text still trips a repetition signal, the re-run changed nothing and the original chunk is kept and flagged. The guard is experimental and off by default.
+- The signals read the recognized text, so a regularly patterned string such as a code read aloud can trigger a re-run. When the joined text still trips a repetition signal, the re-run changed nothing and the original chunk is kept and flagged. The guard is experimental and off by default. See [CUDA repetition guard](#cuda-repetition-guard-opt-in) below for NVIDIA L4 results.
+
+## NVIDIA L4 CUDA benchmarks
+
+Executed on Google Colab **NVIDIA L4** (`sm_89`, `22.03 GiB` VRAM, driver `580.82.07`, CUDA `12.9`) running Python `3.12.3`, PyTorch `2.8.0+cu129` (`bfloat16`), `transformers 5.28.0.dev0`, and `senko 0.1.0` (`device="cuda"`, `mer_cos=0.81`). Weights resolved from Hugging Face cache snapshots: `CohereLabs/cohere-transcribe-2.0` (`e7a14c47621a0b2f905fe22e42f601ac0e218201`) and `CohereLabs/cohere-transcribe-2.0-nano` (`d99838e261282b5198596c33d7a106ca66230ff0`). Note that `senko` on CUDA differs in version (`0.1.0` vs `0.2.2` CoreML on M4) and exhibits minor run-to-run segmentation variance across invocations.
+
+### Unguarded L4 fast-mode baseline (`smoke_45s`, `short_4m`, `overlap_3m`)
+
+Three measured warm runs per group after one persistent warmup pass (18 predictions total; range in parentheses for multi-run timings).
+
+| Slice | Backend | Warm Process s (mean, range) | Mean RTF | Peak Torch GiB | Speakers ref/out | CER | cpCER | DER ±0.25 s | DER strict |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `smoke_45s` | `cohere-2b-cuda-senko` | 2.92 (2.89–2.94) | 0.0648 | 4.467 | 7/1 | 29.03% | 48.39% | 5.56% | 18.67% |
+| `smoke_45s` | `cohere-nano-cuda-senko` | 1.52 (1.49–1.55) | 0.0337 | 1.303 | 7/1 | 45.16% | 54.84% | 5.56% | 18.46% |
+| `short_4m` | `cohere-2b-cuda-senko` | 5.57 (5.24–6.01) | 0.0232 | 4.944 | 7/3 | 14.78% | 17.21% | 2.91% | 8.81% |
+| `short_4m` | `cohere-nano-cuda-senko` | 3.48 (3.32–3.81) | 0.0145 | 1.779 | 7/3 | 19.84% | 21.15% | 2.12% | 8.04% |
+| `overlap_3m` | `cohere-2b-cuda-senko` | 6.72 (6.63–6.81) | 0.0373 | 4.695 | 5/3 | 32.28% | 38.50% | 21.12% | 29.66% |
+| `overlap_3m` | `cohere-nano-cuda-senko` | 6.09 (5.99–6.27) | 0.0339 | 1.529 | 5/3 | 37.94% | 69.30% | 32.88% | 40.61% |
+
+On `overlap_3m`, both CUDA models hit decoder repetition loops: `2B` repeated a 2-character phrase 42 times in chunk 1 (`100` insertions), while `Nano` repeated a 2-character phrase 59 times in chunk 2 until hitting `max_length=512`.
+
+### CUDA repetition guard (opt-in)
+
+With `--cohere-guard` enabled on L4 (`overlap_3m`: 3 warm runs; `short_4m`: 1 warm run control):
+
+| Slice | Backend | Warm Process s (mean) | Peak Torch GiB | Guard Trigger / Adopt | Guard s | CER off → on | cpCER off → on | DER ±0.25 s off → on |
+|---|---|---:|---:|---|---:|---:|---:|---:|
+| `overlap_3m` | `cohere-2b-cuda-senko` | 10.07 | 4.695 | `1 / 1` (chunk 1) | 3.33 | `32.28% → 26.35%` | `38.50% → 32.00%` | `21.12% → 21.73%` |
+| `overlap_3m` | `cohere-nano-cuda-senko` | 9.48 | 1.529 | `1 / 0` (reverted) | 3.54 | `37.94% → 37.94%` | `69.30% → 43.51%` | `32.88% → 20.74%` |
+| `short_4m` | `cohere-2b-cuda-senko` | 5.00 | 4.944 | `0 / 0` | 0.02 | `14.78% → 14.78%` | `17.21% → 17.21%` | `2.91% → 2.91%` |
+| `short_4m` | `cohere-nano-cuda-senko` | 3.98 | 1.779 | `0 / 0` | 0.02 | `19.84% → 19.84%` | `21.15% → 21.15%` | `2.12% → 2.12%` |
+
+- For **2B** on `overlap_3m`, splitting chunk 1 (`42` phrase repeats) reduced total insertions from `100` to `37`, edits from `348` to `284` (`-5.93 pp` CER, `-6.50 pp` cpCER), and max phrase repeats from `42` to `2`.
+- For **Nano** on `overlap_3m`, the left half still repeated (`50` repeats), so the guard reverted cleanly and kept the original text (`1,219` chars identical); the `cpCER`/`DER` shift (`69.30% → 43.51%`, `32.88% → 20.74%`) came from `senko 0.1.0` diarization variance across the separate Colab runs (`missed_speech_sec` `46.57 s` vs `28.94 s`), not ASR output differences.
+- On low-overlap `short_4m`, neither model triggered any re-run, overhead stayed under `0.02 s`, and scores matched identically.
+
+### Natural long meeting (`medium_25m` · 1,500 s · 46 chunks · `--cohere-guard`)
+
+One warm measured run after one warmup pass (`0` guard triggers; `0.11 s` guard overhead):
+
+| Backend | Batch Limit | Warm Process s | RTF | Peak Torch GiB (`nvidia-smi` Max) | Speakers ref/out | CER | cpCER | DER ±0.25 s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `cohere-nano-cuda-senko` | Full (`46`) | 15.40 | 0.0103 | 5.879 (`8.549`) | 7/6 | 25.52% | 32.21% | 8.21% |
+| `cohere-2b-cuda-senko` | Full (`46`) | 20.62 | 0.0137 | 9.043 (`11.680`) | 7/6 | 20.60% | 28.19% | 8.54% |
+| `cohere-2b-cuda-senko` | `micro-batch 16` | 26.57 | 0.0177 | **5.805** (`6.898`) | 7/6 | 20.62% | 28.18% | 8.54% |
+
+Limiting CUDA chunk batches to `DEFAULT_CUDA_CHUNK_BATCH_SIZE = 16` cut 2B peak Torch VRAM by **`35.8%`** (`9.043` to `5.805 GiB`) and `nvidia-smi` max VRAM from `11.680` to `6.898 GiB`, with comparable accuracy and DER.
+
+### Synthetic L4 stress test (`long_60m_synthetic` · 3,600 s · 111 chunks · `--cohere-guard`, `warmup=0`)
+
+Diagnostics only (`stress_test_only`); do not pool with natural meeting accuracy.
+
+| Backend | Batch Limit | Process s | RTF | Peak Torch GiB (`nvidia-smi` Max) | Guard Adopt (Cost) | Diagnostic CER / cpCER / DER ±0.25 s |
+|---|---|---:|---:|---:|---|---|
+| Nano / 2B | Full (`111`) | ❌ Failed (15.5s / 16.9s) | — | — | `F.conv2d` failed `canUse32BitIndexMath` | — |
+| `cohere-nano-cuda-senko` | `micro-batch 16` | 123.81 (ASR 24.89s, Senko 97.69s) | 0.0344 | 2.642 (`3.758`) | Chunk 97 (`35` phrase repeats) adopted (`2.03 s`) | `22.64% / 41.24% / 16.84%` |
+| `cohere-2b-cuda-senko` | `micro-batch 16` | **73.18** (ASR 48.36s, Senko 23.58s) | **0.0203** | **5.806** (`6.090`) | Chunk 98 (`407` char / `203` phrase repeats, `506` tok) adopted (`3.64 s`) | `18.26% / 37.76% / 16.81%` |
+
+Without chunk micro-batching, pushing all `111` chunks into Cohere's convolutional subsampler at once exceeded 32-bit cuDNN index math (`Expected canUse32BitIndexMath...`) on both models. With `max_chunks_per_batch=16`, 2B finished 60 minutes in `73.18 s` (`49.2×` real time) at flat `5.806 GiB` Torch VRAM while catching and fixing a 407-char repetition loop in chunk 98.
 
 ## Verification Status Across Targets
 
 | Target / Suite | Verified | Not Yet Executed |
 |---|---|---|
-| Full offline unit & mock suite (`183` tests) | **183/183 Pass** (repo root & `/tmp`) | — |
-| Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** ([table](#repetition-guard-opt-in)) | — |
-| `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; the five slices were also rebuilt offline from the downloaded source files with identical digests | — |
-| CUDA Transformers (`cohere-*-cuda-senko`), `vLLM` HTTP, Colab L4 Notebook, `gpu_benchmark.py` | **Unit / Mock / Shell Syntax Verified.** Offline: the notebook's cells run against a stand-in interpreter, both CUDA backends run through the real CLI with stand-in weights and their saved runs score with `scripts/score.py`, and the GPU-model gate (`--require-gpu`) passes an L4 and stops a T4 or a CPU runtime on a simulated GPU report | Live NVIDIA L4 / RTX 3090 / RTX 5090 hardware runs |
+| Full offline unit & mock suite (`194` tests) | **194/194 Pass** (repo root & `/tmp`) | — |
+| Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** + **L4 `overlap_3m`, `short_4m`, `medium_25m`, `long_60m_synthetic`** | — |
+| `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; rebuilt offline on M4 & L4 with identical digests | — |
+| CUDA Transformers (`cohere-*-cuda-senko`) on **NVIDIA L4** | **5 AISHELL-4 slices verified on live L4** (`18` unguarded runs across 3 short slices + `--cohere-guard` & `micro-batch 16` runs through `60m`) | Multi-run warm stats on `25m`/`60m`; GPUTW RTX 3090 / RTX 5090 hardware runs |
+| `vLLM` HTTP (`cohere-2b-vllm-senko`) & concurrency harness | Mock & shell-syntax verified (`gpu_benchmark.py` concurrency & `start_vllm_cohere.sh`) | Live `vLLM` server & GPU concurrency sweep |
 | `deploy/cuda/Dockerfile` isolation & bundle contexts | **Context COPY, `.dockerignore` & tar audit verified** | Live `docker build` (requires Docker daemon) |
-| `.github/workflows/ci.yml` | [Hosted CI passed on the baseline](https://github.com/OceanChang0406/meeting-asr-benchmark/actions/runs/49129722083) | — |
+| `.github/workflows/ci.yml` | [View CI runs and results](https://github.com/OceanChang0406/meeting-asr-benchmark/actions/workflows/ci.yml) | — |
 
 ## Public Benchmark Data Policy
 
