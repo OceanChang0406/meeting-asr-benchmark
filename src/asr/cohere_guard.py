@@ -1,4 +1,4 @@
-"""Opt-in repetition guard for the MLX Cohere Transcribe backends on Apple Silicon.
+"""Opt-in repetition guard for the MLX and CUDA Cohere Transcribe backends.
 
 mlx-audio decodes each chunk of at most 35 seconds greedily with a 1024-token budget. On rare
 chunks the decoder falls into a repetition loop and only stops once the budget is exhausted; the

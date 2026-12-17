@@ -166,18 +166,7 @@ def build_parser(*, pre_defaults: dict[str, Any] | None = None) -> argparse.Argu
     parser.add_argument("--min-window-overlap-sec", type=float, default=DEFAULT_MIN_WINDOW_OVERLAP_SEC)
     parser.add_argument("--max-window-seconds", type=float, default=DEFAULT_MAX_WINDOW_SECONDS)
     parser.add_argument("--max-fallback-ratio", type=float, default=DEFAULT_MAX_FALLBACK_RATIO)
-    parser.add_argument(
-        "--cohere-guard",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Experimental MLX Cohere repetition guard: re-run chunks stuck in repetition (off by default)",
-    )
-    parser.add_argument("--cohere-guard-max-same-char", type=int, default=DEFAULT_MAX_SAME_CHAR_RUN)
-    parser.add_argument("--cohere-guard-max-phrase-repeat", type=int, default=DEFAULT_MAX_PHRASE_REPEAT)
-    parser.add_argument("--cohere-guard-max-chars-per-second", type=float, default=DEFAULT_MAX_CHARS_PER_SECOND)
-    parser.add_argument("--cohere-guard-max-rerun-windows", type=int, default=DEFAULT_MAX_RERUN_WINDOWS)
-    parser.add_argument("--cohere-guard-max-rerun-ratio", type=float, default=DEFAULT_MAX_RERUN_RATIO)
-    parser.add_argument("--cohere-guard-rerun-timeout-seconds", type=float, default=DEFAULT_RERUN_TIMEOUT_SECONDS)
+    add_cohere_guard_args(parser)
     parser.add_argument(
         "--allow-online",
         action=argparse.BooleanOptionalAction,
@@ -200,7 +189,30 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, argpa
     return parser.parse_args(argv), parser
 
 
-COHERE_GUARD_BACKENDS = ("cohere-2b-senko", "cohere-nano-senko", "cohere-2b-pyannote", "hybrid-cohere-vibevoice")
+def add_cohere_guard_args(parser: argparse.ArgumentParser) -> None:
+    """Register experimental Cohere repetition guard CLI flags on ``parser``."""
+    parser.add_argument(
+        "--cohere-guard",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Experimental MLX/CUDA Cohere repetition guard: re-run chunks stuck in repetition (off by default)",
+    )
+    parser.add_argument("--cohere-guard-max-same-char", type=int, default=DEFAULT_MAX_SAME_CHAR_RUN)
+    parser.add_argument("--cohere-guard-max-phrase-repeat", type=int, default=DEFAULT_MAX_PHRASE_REPEAT)
+    parser.add_argument("--cohere-guard-max-chars-per-second", type=float, default=DEFAULT_MAX_CHARS_PER_SECOND)
+    parser.add_argument("--cohere-guard-max-rerun-windows", type=int, default=DEFAULT_MAX_RERUN_WINDOWS)
+    parser.add_argument("--cohere-guard-max-rerun-ratio", type=float, default=DEFAULT_MAX_RERUN_RATIO)
+    parser.add_argument("--cohere-guard-rerun-timeout-seconds", type=float, default=DEFAULT_RERUN_TIMEOUT_SECONDS)
+
+
+COHERE_GUARD_BACKENDS = (
+    "cohere-2b-senko",
+    "cohere-nano-senko",
+    "cohere-2b-pyannote",
+    "hybrid-cohere-vibevoice",
+    "cohere-2b-cuda-senko",
+    "cohere-nano-cuda-senko",
+)
 
 
 def resolve_cohere_guard(args: argparse.Namespace, parser: argparse.ArgumentParser) -> GuardThresholds | None:
@@ -208,7 +220,7 @@ def resolve_cohere_guard(args: argparse.Namespace, parser: argparse.ArgumentPars
     if not args.cohere_guard:
         return None
     if args.backend not in COHERE_GUARD_BACKENDS:
-        parser.error("--cohere-guard applies only to the MLX Cohere backends: " + ", ".join(COHERE_GUARD_BACKENDS))
+        parser.error("--cohere-guard applies only to the MLX/CUDA Cohere backends: " + ", ".join(COHERE_GUARD_BACKENDS))
     try:
         return GuardThresholds(
             max_same_char_run=args.cohere_guard_max_same_char,
@@ -218,7 +230,7 @@ def resolve_cohere_guard(args: argparse.Namespace, parser: argparse.ArgumentPars
             max_rerun_ratio=args.cohere_guard_max_rerun_ratio,
             rerun_timeout_seconds=args.cohere_guard_rerun_timeout_seconds,
         ).validated()
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         parser.error(f"Invalid --cohere-guard settings: {exc}")
 
 
@@ -303,15 +315,17 @@ def main(argv: list[str] | None = None) -> None:
             senko_device=args.senko_device,
         )
     elif args.backend in {"cohere-2b-cuda-senko", "cohere-nano-cuda-senko"}:
-        result = run_cohere_cuda_senko(
-            args.audio,
-            backend=args.backend,
-            transcript_mode=args.transcript_mode,
-            senko_segments=args.senko_segments,
-            senko_mer_cos=DEFAULT_HYBRID_MER_COS if args.senko_mer_cos is None else args.senko_mer_cos,
-            senko_device=args.senko_device,
-            local_files_only=local_files_only,
-        )
+        cuda_kwargs: dict[str, Any] = {
+            "backend": args.backend,
+            "transcript_mode": args.transcript_mode,
+            "senko_segments": args.senko_segments,
+            "senko_mer_cos": DEFAULT_HYBRID_MER_COS if args.senko_mer_cos is None else args.senko_mer_cos,
+            "senko_device": args.senko_device,
+            "local_files_only": local_files_only,
+        }
+        if cohere_guard is not None:
+            cuda_kwargs["cohere_guard"] = cohere_guard
+        result = run_cohere_cuda_senko(args.audio, **cuda_kwargs)
     else:
         result = run_cohere_senko(
             args.audio,

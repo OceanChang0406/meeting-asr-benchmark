@@ -816,6 +816,78 @@ class TestL4PreflightOfflineRuns(unittest.TestCase):
                     self.assertEqual((row["ref_speakers"], row["hyp_speakers"]), (2, 2))
                 self.assertIn("| `summary.run1.json` |", table.getvalue())
 
+    def test_cuda_cohere_guard_forwards_and_records_telemetry(self):
+        from src.asr.cohere_guard import GuardThresholds
+
+        seen_guards: list[object] = []
+
+        def fake_transcribe(processor, model, audio: Path, *, transcript_mode: str, language: str, cohere_guard=None):
+            seen_guards.append(cohere_guard)
+            return {
+                "text": "你好好世界",
+                "words": [
+                    {"text": "你", "start": 0.1, "end": 0.4},
+                    {"text": "好", "start": 0.4, "end": 0.6},
+                    {"text": "好", "start": 0.6, "end": 0.9},
+                    {"text": "世", "start": 1.0, "end": 1.4},
+                    {"text": "界", "start": 1.4, "end": 1.8},
+                ],
+                "asr_seconds": 0.5,
+                "alignment_fallbacks": [],
+                "asr_non_punct_chars": 5,
+                "cohere_guard": {
+                    "thresholds": {},
+                    "chunks": {"count": 1, "token_budget_reached": 0, "ctc_fallbacks": 0},
+                    "counts": {"triggered": 1, "adopted": 1, "reverted": 0},
+                    "seconds": {"rerun_adopted": 0.1, "rerun_discarded": 0.0, "rerun_total": 0.1, "guard_overhead": 0.01, "guard_total": 0.11},
+                    "windows": [],
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_silent_wav(root / "smoke_45s.wav", seconds=2.0)
+            _write_synthetic_gt(root / "smoke_45s_gt.json", seconds=2.0)
+            stack = _FakeCudaStack()
+            stack.transcribe = fake_transcribe  # type: ignore[method-assign]
+            out = root / "group" / "summary.json"
+            argv = self._group_argv(root, "cohere-2b-cuda-senko", out) + [
+                "--warmup-runs", "0",
+                "--measure-runs", "1",
+                "--cohere-guard",
+                "--cohere-guard-max-phrase-repeat", "5",
+            ]
+            self._run_gpu_benchmark(argv, stack, vram=(1024**3, "torch_max_memory_allocated"), telemetry=_NO_SAMPLES)
+
+            self.assertEqual(len(seen_guards), 1)
+            self.assertEqual(seen_guards[0], GuardThresholds(max_phrase_repeat=5))
+            summary = json.loads(out.read_text(encoding="utf-8"))
+            self.assertTrue(summary["provenance"]["effective_config"]["cohere_guard"])
+            self.assertEqual(summary["provenance"]["effective_config"]["cohere_guard_max_phrase_repeat"], 5)
+            self.assertEqual(summary["cohere_guard"]["chunks"]["count"], 1)
+            self.assertEqual(summary["cohere_guard"]["counts"]["adopted"], 1)
+            pred = json.loads((out.parent / "summary.run1.json").read_text(encoding="utf-8"))
+            self.assertEqual(pred["cohere_guard"]["counts"]["adopted"], 1)
+
+    def test_hybrid_cohere_guard_forwarding_in_runner(self):
+        from scripts.gpu_benchmark import PersistentBenchmarkRunner
+        from src.asr.cohere_guard import GuardThresholds
+
+        seen: list[object] = []
+
+        def fake_hybrid(audio: Path, **kwargs):
+            seen.append(kwargs.get("cohere_guard"))
+            return {"processing_seconds": 0.4, "models": {}, "cohere_guard": {"counts": {"adopted": 0}}}
+
+        runner = PersistentBenchmarkRunner(
+            backend="hybrid-cohere-vibevoice",
+            cohere_guard=GuardThresholds(max_same_char_run=8),
+        )
+        with patch("scripts.gpu_benchmark.run_hybrid_cohere_vibevoice", side_effect=fake_hybrid):
+            out = runner.run_once(Path("clip.wav"), 4.0)
+        self.assertEqual(seen, [GuardThresholds(max_same_char_run=8)])
+        self.assertIn("cohere_guard", out)
+
     def test_without_predictions_or_cost_flags_the_cli_keeps_its_old_output_shape(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -994,15 +1066,13 @@ class TestL4PreflightOfflineRuns(unittest.TestCase):
         ):
             self.assertEqual(_read_cuda_peak_vram(), (None, None))
 
-    def test_cuda_path_carries_no_mlx_repetition_guard(self):
+    def test_cuda_path_keeps_repetition_guard_opt_in_and_off_by_default(self):
         import inspect
 
         from src.asr.cohere_vllm import transcribe_cohere_transformers_cuda
 
-        self.assertNotIn("cohere_guard", inspect.signature(transcribe_cohere_transformers_cuda).parameters)
-        source = (REPO_ROOT / "scripts/gpu_benchmark.py").read_text(encoding="utf-8")
-        self.assertNotIn("cohere_guard", source)
-        self.assertNotIn("GuardThresholds", source)
+        param = inspect.signature(transcribe_cohere_transformers_cuda).parameters["cohere_guard"]
+        self.assertIsNone(param.default)
         for argv_cell in _code_cell_sources():
             self.assertNotIn("cohere-guard", argv_cell)
 

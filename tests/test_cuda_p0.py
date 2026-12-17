@@ -18,7 +18,17 @@ import yaml
 from deploy.cuda.write_provenance import write_container_provenance
 from scripts.export_deploy_bundle import collect_bundle_paths, export_deploy_bundle
 from src.alignment.aligner import align_words_to_turns
-from src.asr.cohere_vllm import extract_transformers_words, transcribe_cohere_transformers_cuda
+from src.asr.cohere_guard import GuardThresholds
+from src.asr.cohere_vllm import (
+    DEFAULT_CUDA_CHUNK_BATCH_SIZE,
+    _cuda_chunk_telemetry,
+    _load_cuda_waveform,
+    _normalize_per_row_entries,
+    extract_transformers_words,
+    load_cohere_transformers_cuda,
+    transcribe_cohere_transformers_cuda,
+    transformers_revision,
+)
 from src.eval.provenance import BUNDLE_VERSION_FILE, resolve_git_provenance
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -164,6 +174,528 @@ class TestCudaP0Fixes(unittest.TestCase):
         self.assertEqual(out["text"], "你好世界")
         self.assertEqual(len(out["words"]), 2)
         self.assertEqual(out["words"][1], {"text": "世界", "start": 0.45, "end": 0.9})
+
+    def test_transformers_revision_falls_back_to_local_snapshot_cache(self):
+        model = SimpleNamespace(config=SimpleNamespace(_commit_hash=None, _name_or_path="CohereLabs/cohere-transcribe-2.0"))
+        with patch("huggingface_hub.snapshot_download", return_value="/root/.cache/huggingface/hub/models--x/snapshots/" + "E" * 40) as dl:
+            rev = transformers_revision(model)
+        self.assertEqual(rev, "e" * 40)
+        dl.assert_called_once_with("CohereLabs/cohere-transcribe-2.0", local_files_only=True)
+        for bad in ("/tmp/my-local-model", "/snapshots/" + "a" * 39, "/snapshots/" + "a" * 41, "/snapshots/" + "g" * 40):
+            with patch("huggingface_hub.snapshot_download", return_value=bad):
+                self.assertIsNone(transformers_revision(model))
+        with patch("huggingface_hub.snapshot_download", side_effect=RuntimeError("offline miss")):
+            self.assertIsNone(transformers_revision(model))
+        attr_model = SimpleNamespace(name_or_path="CohereLabs/cohere-transcribe-2.0-nano")
+        with patch("huggingface_hub.snapshot_download", return_value="/snapshots/" + "b" * 40):
+            self.assertEqual(transformers_revision(attr_model), "b" * 40)
+
+    def test_normalize_per_row_entries_and_chunk_telemetry_edge_cases(self):
+        self.assertEqual(_normalize_per_row_entries({"chunks": [{"text": "a"}]}, 0), [])
+        self.assertEqual(
+            _normalize_per_row_entries({"chunks": [{"text": "a"}]}, 3),
+            [{"chunks": [{"text": "a"}]}, {"chunks": []}, {"chunks": []}],
+        )
+        self.assertEqual(
+            _normalize_per_row_entries([{"chunks": [1]}, "bad"], 3),
+            [{"chunks": [1]}, {"chunks": []}, {"chunks": []}],
+        )
+        self.assertEqual(
+            _normalize_per_row_entries([{"chunks": [1]}, {"chunks": [2]}, {"chunks": [3]}], 2),
+            [{"chunks": [1]}, {"chunks": [2]}],
+        )
+        self.assertEqual(_normalize_per_row_entries(None, 2), [{"chunks": []}, {"chunks": []}])
+
+        # max_new_tokens takes precedence over a smaller default max_length, and sequence eos_token_id works
+        model_seq_eos = SimpleNamespace(
+            config=SimpleNamespace(eos_token_id=2),
+            generation_config=SimpleNamespace(eos_token_id=[2, 99], max_length=20, max_new_tokens=100),
+        )
+        inputs = {"decoder_input_ids": SimpleNamespace(shape=(2, 4))}
+        # Row 0: stopped at EOS 99 (tail len=30 tokens before stopping -> eos_pos=3); Row 1: no EOS and len(tail)=20 < 100
+        seqs = [
+            [1, 1, 1, 1, 10, 11, 12, 99, 0],
+            [1] * 24,
+        ]
+        tel = _cuda_chunk_telemetry(model_seq_eos, inputs, seqs, 2)
+        self.assertEqual((tel[0].generated_tokens, tel[0].token_budget_reached), (3, False))
+        self.assertEqual((tel[1].generated_tokens, tel[1].token_budget_reached), (20, False))
+
+        # No EOS ID returns None cleanly
+        no_eos_model = SimpleNamespace(config=SimpleNamespace(eos_token_id=None), generation_config=SimpleNamespace())
+        self.assertIsNone(_cuda_chunk_telemetry(no_eos_model, {}, [[1, 2]], 1))
+
+    def test_cuda_guard_default_batch_boundary_strips_chunk_index_and_fallbacks(self):
+        class _SliceTensor:
+            def __init__(self, rows):
+                self.rows = rows
+                self.shape = (len(rows), len(rows[0])) if rows else (0, 0)
+
+            def __getitem__(self, sl):
+                return _SliceTensor(self.rows[sl])
+
+            def sum(self, dim=-1):
+                vals = [int(r[0]) for r in self.rows]
+                return SimpleNamespace(tolist=lambda: vals)
+
+        class _Batch(dict):
+            def to(self, *args, **kwargs):
+                return self
+
+        fake_torch = SimpleNamespace(
+            inference_mode=MagicMock(return_value=MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False))
+        )
+        seen_batch_sizes: list[int] = []
+        seen_aci_flags: list[bool] = []
+        fake_model = SimpleNamespace(
+            device="cuda:0",
+            dtype="bfloat16",
+            config=SimpleNamespace(eos_token_id=2),
+            generation_config=SimpleNamespace(max_length=512, max_new_tokens=None),
+        )
+
+        # Verify default batch size is 16: 17 chunks splits [16, 1] and strips audio_chunk_index in micro-batches
+        def fake_apply(audio_input, *, language: str, transcript_mode: str):
+            return _Batch(
+                {
+                    "input_features": _SliceTensor([[1000]] * 17),
+                    "attention_mask": _SliceTensor([[1000]] * 17),
+                    "decoder_input_ids": _SliceTensor([[1, 2, 3, 4]] * 17),
+                    "audio_chunk_index": [(0, i) for i in range(17)],
+                }
+            )
+
+        def fake_generate(**kwargs):
+            seen_aci_flags.append("audio_chunk_index" in kwargs)
+            n = kwargs["attention_mask"].shape[0]
+            seen_batch_sizes.append(n)
+            return SimpleNamespace(sequences=[[1, 1, 1, 1, 10, 2]] * n, alignment_logits=object())
+
+        def fake_align(texts, logits, mask, *, language: str):
+            return [
+                {
+                    "chunks": [{"text": t, "timestamp": (0.2, 0.6)}],
+                    "alignment_error": "forced_align_failed" if i == 0 and len(texts) == 16 else None,
+                    "unaligned_words": ["x"] if i == 0 and len(texts) == 1 else [],
+                }
+                for i, t in enumerate(texts)
+            ]
+
+        fake_processor = SimpleNamespace(
+            feature_extractor=SimpleNamespace(sampling_rate=16000, hop_length=160),
+            apply_transcription_request=fake_apply,
+            decode=lambda seqs, **kw: ["正常句"] * len(seqs),
+            align_word_timestamps=fake_align,
+        )
+        fake_model.generate = fake_generate
+
+        self.assertEqual(DEFAULT_CUDA_CHUNK_BATCH_SIZE, 16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = Path(tmpdir) / "stereo_170s.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00\x00\x00" * (16000 * 10))
+            samples = _load_cuda_waveform(wav_path, 16000)
+            self.assertEqual(samples.ndim, 1)
+
+            bad_sr = Path(tmpdir) / "bad_8k.wav"
+            with wave.open(str(bad_sr), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(8000)
+                wf.writeframes(b"\x00\x00" * 8000)
+            with self.assertRaises(ValueError):
+                _load_cuda_waveform(bad_sr, 16000)
+
+            with patch.dict(sys.modules, {"torch": fake_torch}):
+                out = transcribe_cohere_transformers_cuda(
+                    fake_processor,
+                    fake_model,
+                    wav_path,
+                    transcript_mode="clean",
+                    language="zh",
+                    cohere_guard=GuardThresholds(),
+                )
+
+        self.assertEqual(seen_batch_sizes, [16, 1])
+        self.assertEqual(seen_aci_flags, [False, False])
+        self.assertEqual(len(out["alignment_fallbacks"]), 2)
+        sec = out["cohere_guard"]["seconds"]
+        self.assertAlmostEqual(sec["guard_total"], round(sec["rerun_total"] + sec["guard_overhead"], 4), places=4)
+
+    def test_load_cohere_transformers_cuda_prefers_dtype_and_falls_back(self):
+        seen_kwargs: list[dict[str, object]] = []
+
+        def fake_from_pretrained(model_id: str, **kwargs: object):
+            seen_kwargs.append(dict(kwargs))
+            if "dtype" in kwargs and len(seen_kwargs) == 2:
+                raise TypeError("unexpected keyword argument 'dtype'")
+            return SimpleNamespace(id=model_id, kwargs=kwargs)
+
+        fake_torch = SimpleNamespace(bfloat16="BF16", float16="FP16", float32="FP32")
+        fake_tf = SimpleNamespace(
+            AutoProcessor=SimpleNamespace(from_pretrained=lambda mid, **kw: f"PROC:{mid}"),
+            AutoModelForSpeechSeq2Seq=SimpleNamespace(from_pretrained=fake_from_pretrained),
+        )
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_tf}):
+            proc1, mod1, _ = load_cohere_transformers_cuda("repo/a", local_files_only=True)
+            proc2, mod2, _ = load_cohere_transformers_cuda("repo/b", local_files_only=False)
+        self.assertEqual(proc1, "PROC:repo/a")
+        self.assertEqual(mod1.kwargs["dtype"], "BF16")
+        self.assertEqual(proc2, "PROC:repo/b")
+        self.assertEqual(mod2.kwargs["torch_dtype"], "BF16")
+
+    def test_transcribe_cohere_transformers_cuda_guard_splits_repeating_chunk_and_accounts_cost(self):
+        class _FakeMask:
+            def __init__(self, lengths: list[int]) -> None:
+                self._lengths = lengths
+
+            def sum(self, dim: int = -1):
+                return SimpleNamespace(tolist=lambda: list(self._lengths))
+
+        class _FakeBatch(dict):
+            def to(self, *args, **kwargs):
+                return self
+
+        calls: list[int] = []
+        fake_torch = SimpleNamespace(
+            inference_mode=MagicMock(return_value=MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False))
+        )
+        fake_model = SimpleNamespace(
+            device="cuda:0",
+            dtype="bfloat16",
+            config=SimpleNamespace(eos_token_id=2),
+            generation_config=SimpleNamespace(max_length=512, max_new_tokens=None),
+        )
+
+        def fake_apply(audio_input, *, language: str, transcript_mode: str):
+            calls.append(len(audio_input))
+            if len(calls) == 1:
+                # 1 chunk covering 20s (2000 frames at 10ms)
+                return _FakeBatch(
+                    {
+                        "input_features": "F0",
+                        "attention_mask": _FakeMask([2000]),
+                        "decoder_input_ids": SimpleNamespace(shape=(1, 4)),
+                    }
+                )
+            # Half reruns: 10s each (1000 frames)
+            return _FakeBatch(
+                {
+                    "input_features": f"F{len(calls)}",
+                    "attention_mask": _FakeMask([1000]),
+                    "decoder_input_ids": SimpleNamespace(shape=(1, 4)),
+                }
+            )
+
+        def fake_generate(**kwargs):
+            idx = len(calls)
+            if idx == 1:
+                # No EOS -> length 512 hits max_length budget
+                return SimpleNamespace(sequences=[[1] * 512], alignment_logits=f"L{idx}")
+            return SimpleNamespace(sequences=[[1, 1, 1, 1, 10, 11, 2]], alignment_logits=f"L{idx}")
+
+        def fake_decode(seqs, *, skip_special_tokens: bool = True, audio_chunk_index=None):
+            if len(seqs[0]) == 512:
+                return ["停好" * 20]
+            return ["左半乾淨"] if len(calls) == 2 else ["右半乾淨"]
+
+        def fake_align(texts, logits, mask, *, language: str):
+            text = texts[0]
+            if "停好" in text:
+                return [{"chunks": [{"text": "停", "timestamp": (0.2, 0.4)}, {"text": "好", "timestamp": (0.4, 0.6)}]}]
+            return [{"chunks": [{"text": text[:2], "timestamp": (0.2, 0.6)}, {"text": text[2:], "timestamp": (0.6, 1.0)}]}]
+
+        fake_processor = SimpleNamespace(
+            feature_extractor=SimpleNamespace(sampling_rate=16000, hop_length=160),
+            apply_transcription_request=fake_apply,
+            decode=fake_decode,
+            align_word_timestamps=fake_align,
+        )
+        fake_model.generate = fake_generate
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = Path(tmpdir) / "loop_20s.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * (16000 * 20))
+
+            with patch.dict(sys.modules, {"torch": fake_torch}):
+                out = transcribe_cohere_transformers_cuda(
+                    fake_processor,
+                    fake_model,
+                    wav_path,
+                    transcript_mode="clean",
+                    language="zh",
+                    cohere_guard=GuardThresholds(),
+                )
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(out["text"], "左半乾淨右半乾淨")
+        report = out["cohere_guard"]
+        self.assertEqual(report["counts"]["triggered"], 1)
+        self.assertEqual(report["counts"]["adopted"], 1)
+        self.assertEqual(report["counts"]["reverted"], 0)
+        self.assertGreater(report["seconds"]["guard_total"], 0.0)
+        # Word timestamps shifted by half offsets (0s and 10s)
+        self.assertEqual(out["words"][0], {"text": "左半", "start": 0.2, "end": 0.6})
+        self.assertEqual(out["words"][2], {"text": "右半", "start": 10.2, "end": 10.6})
+
+    def test_transcribe_cohere_transformers_cuda_guard_keeps_original_when_halves_fail(self):
+        class _FakeMask:
+            def __init__(self, lengths: list[int]) -> None:
+                self._lengths = lengths
+
+            def sum(self, dim: int = -1):
+                return SimpleNamespace(tolist=lambda: list(self._lengths))
+
+        class _FakeBatch(dict):
+            def to(self, *args, **kwargs):
+                return self
+
+        calls: list[int] = []
+        fake_torch = SimpleNamespace(
+            inference_mode=MagicMock(return_value=MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False))
+        )
+        fake_model = SimpleNamespace(
+            device="cuda:0",
+            dtype="bfloat16",
+            config=SimpleNamespace(eos_token_id=2),
+            generation_config=SimpleNamespace(max_length=512, max_new_tokens=None),
+        )
+
+        def fake_apply(audio_input, *, language: str, transcript_mode: str):
+            calls.append(len(audio_input))
+            length = 2000 if len(calls) == 1 else 1000
+            return _FakeBatch({"input_features": "F", "attention_mask": _FakeMask([length])})
+
+        fake_model.generate = lambda **kw: SimpleNamespace(sequences=[[1, 1, 2]], alignment_logits="L")
+        fake_processor = SimpleNamespace(
+            feature_extractor=SimpleNamespace(sampling_rate=16000, hop_length=160),
+            apply_transcription_request=fake_apply,
+            decode=lambda seqs, **kw: ["停好" * 20],
+            align_word_timestamps=lambda texts, logits, mask, *, language: [{"chunks": []}],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = Path(tmpdir) / "bad_20s.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * (16000 * 20))
+
+            with patch.dict(sys.modules, {"torch": fake_torch}):
+                out = transcribe_cohere_transformers_cuda(
+                    fake_processor,
+                    fake_model,
+                    wav_path,
+                    transcript_mode="clean",
+                    language="zh",
+                    cohere_guard=GuardThresholds(),
+                )
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(out["text"], "停好" * 20)
+        self.assertEqual(out["cohere_guard"]["counts"]["adopted"], 0)
+        self.assertEqual(out["cohere_guard"]["counts"]["reverted"], 1)
+
+    def test_transcribe_cohere_transformers_cuda_micro_batches_long_audio_without_guard(self):
+        class _SliceTensor:
+            def __init__(self, rows):
+                self.rows = rows
+                self.shape = (len(rows),) + ((len(rows[0]),) if rows and isinstance(rows[0], list) else ())
+
+            def __getitem__(self, sl):
+                return _SliceTensor(self.rows[sl])
+
+            def sum(self, dim=-1):
+                vals = [int(r[0]) for r in self.rows]
+                return SimpleNamespace(tolist=lambda: vals)
+
+        class _Batch(dict):
+            def to(self, *args, **kwargs):
+                return self
+
+        fake_torch = SimpleNamespace(
+            inference_mode=MagicMock(return_value=MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False))
+        )
+        batch_sizes: list[int] = []
+        fake_model = SimpleNamespace(device="cuda:0", dtype="bfloat16")
+
+        def fake_generate(**kwargs):
+            rows = kwargs["attention_mask"].shape[0]
+            batch_sizes.append(rows)
+            idx_start = sum(batch_sizes[:-1])
+            seqs = [[idx_start + i] for i in range(rows)]
+            return SimpleNamespace(sequences=seqs, alignment_logits=seqs)
+
+        labels = ["零", "壹", "貳", "參", "肆"]
+        fake_processor = SimpleNamespace(
+            feature_extractor=SimpleNamespace(sampling_rate=16000, hop_length=160),
+            apply_transcription_request=lambda audio_in, **kw: _Batch(
+                {
+                    # 5 chunks, 1000 frames (10s) each
+                    "input_features": _SliceTensor([[1000], [1000], [1000], [1000], [1000]]),
+                    "attention_mask": _SliceTensor([[1000], [1000], [1000], [1000], [1000]]),
+                    "audio_chunk_index": [(0, i) for i in range(5)],
+                }
+            ),
+            decode=lambda seqs, **kw: [labels[s[0]] for s in seqs],
+            align_word_timestamps=lambda texts, logits, mask, *, language: [
+                {"chunks": [{"text": t, "timestamp": (0.5, 1.0)}]} for t in texts
+            ],
+        )
+        fake_model.generate = fake_generate
+
+        with patch.dict(sys.modules, {"torch": fake_torch}):
+            out = transcribe_cohere_transformers_cuda(
+                fake_processor,
+                fake_model,
+                Path("long_50s.wav"),
+                transcript_mode="clean",
+                language="zh",
+                max_chunks_per_batch=2,
+            )
+
+        self.assertEqual(batch_sizes, [2, 2, 1])
+        self.assertEqual(out["text"], "零壹貳參肆")
+        self.assertEqual(
+            out["words"],
+            [
+                {"text": "零", "start": 0.5, "end": 1.0},
+                {"text": "壹", "start": 10.5, "end": 11.0},
+                {"text": "貳", "start": 20.5, "end": 21.0},
+                {"text": "參", "start": 30.5, "end": 31.0},
+                {"text": "肆", "start": 40.5, "end": 41.0},
+            ],
+        )
+
+    def test_transcribe_cohere_transformers_cuda_micro_batches_long_audio_with_guard(self):
+        class _SliceTensor:
+            def __init__(self, rows):
+                self.rows = rows
+                self.shape = (len(rows), len(rows[0])) if rows else (0, 0)
+
+            def __getitem__(self, sl):
+                return _SliceTensor(self.rows[sl])
+
+            def sum(self, dim=-1):
+                vals = [int(r[0]) for r in self.rows]
+                return SimpleNamespace(tolist=lambda: vals)
+
+        class _Batch(dict):
+            def to(self, *args, **kwargs):
+                return self
+
+        fake_torch = SimpleNamespace(
+            inference_mode=MagicMock(return_value=MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False))
+        )
+        generate_batch_sizes: list[int] = []
+        apply_calls: list[int] = []
+        fake_model = SimpleNamespace(
+            device="cuda:0",
+            dtype="bfloat16",
+            config=SimpleNamespace(eos_token_id=2),
+            generation_config=SimpleNamespace(max_length=512, max_new_tokens=None),
+        )
+
+        def fake_apply(audio_input, *, language: str, transcript_mode: str):
+            apply_calls.append(len(audio_input))
+            if len(apply_calls) == 1:
+                # 4 chunks of 20s each = 80s (2000 frames per chunk)
+                return _Batch(
+                    {
+                        "input_features": _SliceTensor([[2000], [2000], [2000], [2000]]),
+                        "attention_mask": _SliceTensor([[2000], [2000], [2000], [2000]]),
+                        "decoder_input_ids": _SliceTensor([[1, 2, 3, 4]] * 4),
+                        "audio_chunk_index": [(0, i) for i in range(4)],
+                    }
+                )
+            # Half reruns for chunk 2 (10s each = 1000 frames)
+            return _Batch(
+                {
+                    "input_features": _SliceTensor([[1000]]),
+                    "attention_mask": _SliceTensor([[1000]]),
+                    "decoder_input_ids": _SliceTensor([[1, 2, 3, 4]]),
+                }
+            )
+
+        def fake_generate(**kwargs):
+            rows = kwargs["attention_mask"].shape[0]
+            generate_batch_sizes.append(rows)
+            b_idx = len(generate_batch_sizes)
+            if b_idx == 1:
+                seqs = [[1, 1, 1, 1, 10, 2], [1, 1, 1, 1, 11, 2]]
+            elif b_idx == 2:
+                # Chunk 2 hits max_length=512 (no EOS)
+                seqs = [[1] * 512, [1, 1, 1, 1, 13, 2]]
+            elif b_idx == 3:
+                seqs = [[1, 1, 1, 1, 20, 2]]
+            else:
+                seqs = [[1, 1, 1, 1, 21, 2]]
+            return SimpleNamespace(sequences=seqs, alignment_logits=seqs)
+
+        def fake_decode(seqs, **kwargs):
+            out = []
+            for s in seqs:
+                if len(s) == 512:
+                    out.append("停好" * 20)
+                else:
+                    tok = s[4]
+                    out.append({10: "甲塊", 11: "乙塊", 13: "丁塊", 20: "丙左", 21: "丙右"}[tok])
+            return out
+
+        def fake_align(texts, logits, mask, *, language: str):
+            return [{"chunks": [{"text": t, "timestamp": (0.2, 0.8)}]} for t in texts]
+
+        fake_processor = SimpleNamespace(
+            feature_extractor=SimpleNamespace(sampling_rate=16000, hop_length=160),
+            apply_transcription_request=fake_apply,
+            decode=fake_decode,
+            align_word_timestamps=fake_align,
+        )
+        fake_model.generate = fake_generate
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = Path(tmpdir) / "mb_80s.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * (16000 * 80))
+
+            with patch.dict(sys.modules, {"torch": fake_torch}):
+                out = transcribe_cohere_transformers_cuda(
+                    fake_processor,
+                    fake_model,
+                    wav_path,
+                    transcript_mode="clean",
+                    language="zh",
+                    cohere_guard=GuardThresholds(),
+                    max_chunks_per_batch=2,
+                )
+
+        # First pass batched [2, 2], then 2 half reruns of 1 row each -> [2, 2, 1, 1]
+        self.assertEqual(generate_batch_sizes, [2, 2, 1, 1])
+        self.assertEqual(out["text"], "甲塊乙塊丙左丙右丁塊")
+        self.assertEqual(out["cohere_guard"]["chunks"]["count"], 4)
+        self.assertEqual(out["cohere_guard"]["counts"]["triggered"], 1)
+        self.assertEqual(out["cohere_guard"]["counts"]["adopted"], 1)
+        self.assertEqual(
+            out["words"],
+            [
+                {"text": "甲塊", "start": 0.2, "end": 0.8},
+                {"text": "乙塊", "start": 20.2, "end": 20.8},
+                {"text": "丙左", "start": 40.2, "end": 40.8},
+                {"text": "丙右", "start": 50.2, "end": 50.8},
+                {"text": "丁塊", "start": 60.2, "end": 60.8},
+            ],
+        )
 
     def test_dockerignore_and_dockerfile_isolation(self):
         ignore_rules = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()

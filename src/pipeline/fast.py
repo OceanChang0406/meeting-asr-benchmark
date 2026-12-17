@@ -117,7 +117,7 @@ def _build_aligned_result(
     }
     result.update(extra_meta)
     if asr_out.get("cohere_guard"):
-        # Only present when the MLX repetition guard ran; absent output stays baseline-compatible.
+        # Only present when the Cohere repetition guard ran; absent output stays baseline-compatible.
         result["cohere_guard"] = asr_out["cohere_guard"]
     return result
 
@@ -372,6 +372,7 @@ def run_cohere_cuda_senko(
     senko_mer_cos: float | None = 0.81,
     senko_device: str = "auto",
     local_files_only: bool = False,
+    cohere_guard: GuardThresholds | None = None,
 ) -> dict[str, Any]:
     """Run Cohere Transcribe 2 (2B / Nano) via Hugging Face Transformers CUDA + Senko."""
     repository, _ = MODELS[backend]
@@ -379,18 +380,31 @@ def run_cohere_cuda_senko(
         repository,
         local_files_only=local_files_only,
     )
-    base_result, _, _, _ = _run_cohere_senko_shared(
-        audio,
-        asr_model_label=repository,
-        asr_resolved_rev=transformers_revision(model),
-        asr_setup_seconds=asr_setup_seconds,
-        asr_run_fn=lambda: transcribe_cohere_transformers_cuda(
+
+    def _run_asr() -> dict[str, Any]:
+        if cohere_guard is None:
+            return transcribe_cohere_transformers_cuda(
+                processor,
+                model,
+                audio,
+                transcript_mode=transcript_mode,
+                language="zh",
+            )
+        return transcribe_cohere_transformers_cuda(
             processor,
             model,
             audio,
             transcript_mode=transcript_mode,
             language="zh",
-        ),
+            cohere_guard=cohere_guard,
+        )
+
+    base_result, _, _, _ = _run_cohere_senko_shared(
+        audio,
+        asr_model_label=repository,
+        asr_resolved_rev=transformers_revision(model),
+        asr_setup_seconds=asr_setup_seconds,
+        asr_run_fn=_run_asr,
         transcript_mode=transcript_mode,
         senko_segments=senko_segments,
         senko_mer_cos=senko_mer_cos,

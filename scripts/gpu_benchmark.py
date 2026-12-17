@@ -29,8 +29,16 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from deploy.cuda.check_env import collect_env_report
-from scripts.benchmark import load_dotenv, load_yaml_defaults, validate_yaml_defaults
+from scripts.benchmark import (
+    add_cohere_guard_args,
+    cohere_guard_effective_config,
+    load_dotenv,
+    load_yaml_defaults,
+    resolve_cohere_guard,
+    validate_yaml_defaults,
+)
 from src.alignment.aligner import align_words_to_turns
+from src.asr.cohere_guard import GuardThresholds
 from src.asr.cohere_mlx import clear_mlx_cache, load_cohere_mlx_model, transcribe_cohere_mlx
 from src.asr.cohere_vllm import (
     load_cohere_transformers_cuda,
@@ -223,6 +231,7 @@ class PersistentBenchmarkRunner:
         max_window_seconds: float = DEFAULT_MAX_WINDOW_SECONDS,
         max_fallback_ratio: float = DEFAULT_MAX_FALLBACK_RATIO,
         local_files_only: bool = True,
+        cohere_guard: GuardThresholds | None = None,
     ) -> None:
         self.backend = backend
         self.transcript_mode = transcript_mode
@@ -240,6 +249,7 @@ class PersistentBenchmarkRunner:
         self.max_window_seconds = max_window_seconds
         self.max_fallback_ratio = max_fallback_ratio
         self.local_files_only = local_files_only
+        self.cohere_guard = cohere_guard
 
         self._loaded = False
         self._asr_model: Any = None
@@ -357,22 +367,24 @@ class PersistentBenchmarkRunner:
             self.load()
 
         if self.backend == "hybrid-cohere-vibevoice":
-            return run_hybrid_cohere_vibevoice(
-                audio,
-                audio_duration=audio_duration,
-                transcript_mode=self.transcript_mode,
-                senko_segments=self.senko_segments,
-                senko_mer_cos=self.senko_mer_cos,
-                senko_device=self.senko_device,
-                pyannote_device=self.pyannote_device,
-                overlap_min_sec=self.overlap_min_sec,
-                fallback_pad_sec=self.fallback_pad_sec,
-                fallback_merge_gap=self.fallback_merge_gap,
-                min_window_overlap_sec=self.min_window_overlap_sec,
-                max_window_seconds=self.max_window_seconds,
-                max_fallback_ratio=self.max_fallback_ratio,
-                local_files_only=self.local_files_only,
-            )
+            hybrid_kwargs: dict[str, Any] = {
+                "audio_duration": audio_duration,
+                "transcript_mode": self.transcript_mode,
+                "senko_segments": self.senko_segments,
+                "senko_mer_cos": self.senko_mer_cos,
+                "senko_device": self.senko_device,
+                "pyannote_device": self.pyannote_device,
+                "overlap_min_sec": self.overlap_min_sec,
+                "fallback_pad_sec": self.fallback_pad_sec,
+                "fallback_merge_gap": self.fallback_merge_gap,
+                "min_window_overlap_sec": self.min_window_overlap_sec,
+                "max_window_seconds": self.max_window_seconds,
+                "max_fallback_ratio": self.max_fallback_ratio,
+                "local_files_only": self.local_files_only,
+            }
+            if self.cohere_guard is not None:
+                hybrid_kwargs["cohere_guard"] = self.cohere_guard
+            return run_hybrid_cohere_vibevoice(audio, **hybrid_kwargs)
 
         if self.backend == "vibevoice":
             vv_out = transcribe_vibevoice_mlx(self._asr_model, audio)
@@ -396,12 +408,17 @@ class PersistentBenchmarkRunner:
 
         # Cohere ASR stage (all persistent Fast Mode variants)
         if self.backend in {"cohere-2b-cuda-senko", "cohere-nano-cuda-senko"}:
+            cuda_kwargs: dict[str, Any] = {
+                "transcript_mode": self.transcript_mode,
+                "language": "zh",
+            }
+            if self.cohere_guard is not None:
+                cuda_kwargs["cohere_guard"] = self.cohere_guard
             asr_out = transcribe_cohere_transformers_cuda(
                 self._asr_processor,
                 self._asr_model,
                 audio,
-                transcript_mode=self.transcript_mode,
-                language="zh",
+                **cuda_kwargs,
             )
             mode_label = self.transcript_mode
         elif self.backend == "cohere-2b-vllm-senko":
@@ -413,11 +430,16 @@ class PersistentBenchmarkRunner:
             )
             mode_label = "vllm"
         else:
+            mlx_kwargs: dict[str, Any] = {
+                "transcript_mode": self.transcript_mode,
+                "language": "zh",
+            }
+            if self.cohere_guard is not None:
+                mlx_kwargs["cohere_guard"] = self.cohere_guard
             asr_out = transcribe_cohere_mlx(
                 self._asr_model,
                 audio,
-                transcript_mode=self.transcript_mode,
-                language="zh",
+                **mlx_kwargs,
             )
             mode_label = self.transcript_mode
 
@@ -898,6 +920,7 @@ def main() -> None:
     parser.add_argument("--gpu-hourly-cost", type=float, default=None)
     parser.add_argument("--currency", type=str, default="TWD")
     parser.add_argument("--allow-online", action=argparse.BooleanOptionalAction, default=False)
+    add_cohere_guard_args(parser)
     if yaml_defaults:
         try:
             validated_defaults = validate_yaml_defaults(parser, yaml_defaults)
@@ -905,6 +928,7 @@ def main() -> None:
             parser.error(str(exc))
         parser.set_defaults(**validated_defaults)
     args = parser.parse_args()
+    cohere_guard = resolve_cohere_guard(args, parser)
 
     if args.allow_online:
         os.environ.pop("HF_HUB_OFFLINE", None)
@@ -951,6 +975,7 @@ def main() -> None:
         max_window_seconds=args.max_window_seconds,
         max_fallback_ratio=args.max_fallback_ratio,
         local_files_only=not args.allow_online,
+        cohere_guard=cohere_guard,
     )
 
     try:
@@ -1084,6 +1109,8 @@ def main() -> None:
             "gpu_hourly_cost": args.gpu_hourly_cost,
             "currency": args.currency,
         }
+        if cohere_guard is not None:
+            effective_config.update(cohere_guard_effective_config(cohere_guard))
         device_label = (
             env_report.get("gpu_name")
             or ("cuda" if env_report.get("cuda_available") else None)
@@ -1142,6 +1169,8 @@ def main() -> None:
             "hybrid": _extract_hybrid_telemetry(rep),
             "concurrency_sweep": concurrency_sweep,
         }
+        if rep.get("cohere_guard") is not None:
+            payload["cohere_guard"] = rep["cohere_guard"]
     finally:
         runner.close()
 

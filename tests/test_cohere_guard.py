@@ -1,4 +1,4 @@
-"""Synthetic, offline tests for the MLX Cohere repetition guard.
+"""Synthetic, offline tests for the MLX and CUDA Cohere repetition guard.
 
 Every transcript below is made up for the test: no real recognition output is used as a fixture.
 """
@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -964,13 +965,18 @@ class TestGuardCliConfig(unittest.TestCase):
             self.assertEqual(self.resolve(["cohere-2b-senko", "in.wav", "out.json", "--config", str(off), "--cohere-guard"]), GuardThresholds())
 
     def test_guard_is_rejected_for_backends_that_do_not_use_it(self):
-        for backend in ("vibevoice", "cohere-2b-cuda-senko", "cohere-2b-vllm-senko", "cohere-nano-cuda-senko"):
+        for backend in ("vibevoice", "cohere-2b-vllm-senko"):
             with self.subTest(backend=backend), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 self.resolve([backend, "in.wav", "out.json", "--cohere-guard"])
+        for backend in ("cohere-2b-cuda-senko", "cohere-nano-cuda-senko"):
+            with self.subTest(backend=backend):
+                self.assertEqual(self.resolve([backend, "in.wav", "out.json", "--cohere-guard"]), GuardThresholds())
 
     def test_unusable_settings_are_a_cli_error(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.resolve(["cohere-2b-senko", "in.wav", "out.json", "--cohere-guard", "--cohere-guard-max-rerun-ratio", "2"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.resolve(["cohere-2b-senko", "in.wav", "out.json", "--config", str(self._yaml("cohere_guard: true\ncohere_guard_max_same_char: null\n"))])
         with self.assertRaises(ValueError):
             parse_args(["cohere-2b-senko", "in.wav", "out.json", "--config", str(self._yaml("cohere_guard_max_same_char: many"))])
 
@@ -997,6 +1003,43 @@ class TestGuardCliConfig(unittest.TestCase):
             [sys.executable, "-B", "-c", code], env={"PYTHONPATH": str(repo_root), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=False
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_benchmark_main_forwards_guard_to_cuda_and_hybrid(self):
+        from scripts.benchmark import main as benchmark_main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wav_path = root / "in.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * 16000)
+
+            cuda_calls: list[dict[str, object]] = []
+            hybrid_calls: list[dict[str, object]] = []
+
+            def fake_cuda(audio, **kwargs):
+                cuda_calls.append(dict(kwargs))
+                return {"processing_seconds": 0.5, "models": {}, "cohere_guard": {"counts": {"adopted": 0}}}
+
+            def fake_hybrid(audio, **kwargs):
+                hybrid_calls.append(dict(kwargs))
+                return {"processing_seconds": 0.5, "models": {}, "cohere_guard": {"counts": {"adopted": 0}}}
+
+            with (
+                patch("scripts.benchmark.run_cohere_cuda_senko", side_effect=fake_cuda),
+                patch("scripts.benchmark.run_hybrid_cohere_vibevoice", side_effect=fake_hybrid),
+            ):
+                benchmark_main(["cohere-2b-cuda-senko", str(wav_path), str(root / "cuda.json"), "--cohere-guard"])
+                benchmark_main(["hybrid-cohere-vibevoice", str(wav_path), str(root / "hyb.json"), "--cohere-guard"])
+
+            self.assertEqual(cuda_calls[0].get("cohere_guard"), GuardThresholds())
+            self.assertEqual(hybrid_calls[0].get("cohere_guard"), GuardThresholds())
+            cuda_out = json.loads((root / "cuda.json").read_text(encoding="utf-8"))
+            self.assertTrue(cuda_out["provenance"]["effective_config"]["cohere_guard"])
+            hyb_out = json.loads((root / "hyb.json").read_text(encoding="utf-8"))
+            self.assertTrue(hyb_out["provenance"]["effective_config"]["cohere_guard"])
 
 
 if __name__ == "__main__":
