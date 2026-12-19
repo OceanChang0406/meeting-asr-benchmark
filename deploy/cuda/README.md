@@ -23,7 +23,7 @@ This directory contains reproducible Docker, environment-check, Colab, and GPU s
 
 | Platform | GPU / VRAM | Compute Cap | Recommended Base Stack | Role & Verification Status |
 | --- | --- | :---: | --- | --- |
-| **Google Colab L4** | L4 24 GB | `sm_89` | CUDA 12.9, PyTorch `2.8.0+cu129` | Verified: 5 AISHELL-4 slices (`micro-batch 16` + `--cohere-guard`) |
+| **Google Colab L4** | L4 24 GB | `sm_89` | CUDA 12.9, PyTorch `2.8.0+cu129` | Three unguarded slices, then separate guard and micro-batch tests through 60 min |
 | **GPUTW RTX 3090** | RTX 3090 24 GB | `sm_86` | `nvidia/cuda:12.4.1-runtime-ubuntu22.04`, PyTorch >= 2.5 | Target *(unverified)*: automation & `vLLM` concurrency sweep |
 | **GPUTW RTX 5090** | RTX 5090 32 GB | `sm_120` | `nvidia/cuda:12.8.0-devel-ubuntu22.04`, CUDA >= 12.8, PyTorch >= 2.7, `TORCH_CUDA_ARCH_LIST=12.0` | Target *(unverified)*: native BF16 VibeVoice long-audio / FP8 |
 
@@ -67,9 +67,11 @@ The notebook installs with `pip` into the Colab runtime; it does not use `uv.loc
 | Model cache | `HF_HOME`, else `~/.cache/huggingface`. On Colab it is ephemeral and refilled on each new runtime; `check_env.py` records the path and the free disk space | Run time |
 | Benchmark settings | `configs/cuda_default.yaml`: clean transcripts, merged Senko segments, `mer_cos = 0.81`, Senko on `cuda`, `allow_online: true` | Fixed in the repository |
 | Data | `scripts/prepare_aishell4.py` rebuilds the slices from `AISHELL/AISHELL-4`; `--verify-only` compares their SHA-256 digests, durations and pairing with the published `manifest.json` | Digests fixed in the repository |
-| GPU model | `check_env.py --require-gpu "NVIDIA L4"` compares the name PyTorch reports, case-insensitively | Expected name to be confirmed on hardware |
+| GPU model | `check_env.py --require-gpu "NVIDIA L4"` compares the name PyTorch reports, case-insensitively | Confirmed on Colab L4 |
 
-Observed on Colab L4 (`sm_89`): `transformers 5.28.0.dev0` (`142d60f16f83571a1704572afc3d257931da55d0`), `senko 0.1.0` (`1bcb09041bfa170b4a5a4b0af92f66eff76204d5`), and `pyannote-audio 3.4.0` (downgraded from `>=4.0` by `senko[nvidia]`'s dependency resolution) ran with both 2B and Nano on CUDA (`cuda:0` / `senko cuda`). Live multi-run `25m`/`60m` latency variance, `vLLM` concurrency on RTX 3090, and `sm_120` execution on RTX 5090 remain to be exercised.
+**Measured P-003B environment.** The standard Step 2 install failed on `cuml-cu12`. The [six baseline groups](../../docs/experiments.md#p-003b-baseline) ran in a separate Python 3.12 environment with `senko[nvidia-windows]` on Linux and `pyannote-audio 3.4.0`. Both models used CUDA for ASR and Senko reported CUDA, with CPU paths for feature extraction and clustering. The notebook installation sequence above was not validated end to end by those measurements.
+
+Live multi-run `25m`/`60m` latency variance, `vLLM` concurrency on RTX 3090, and `sm_120` execution on RTX 5090 remain to be exercised.
 
 ---
 
@@ -143,7 +145,7 @@ bash deploy/cuda/run_gputw_benchmark.sh /vault/asr_results/run_01 \
 * **Continuous GPU Telemetry (`GpuTelemetryMonitor`)**: Polls `nvidia-smi` every `0.5s` in a background daemon thread during measurement and each concurrency level, reporting `sample_count`, `gpu_util_avg_pct`, `gpu_util_p95_pct`, `gpu_util_max_pct`, `vram_used_avg_bytes`, and `vram_used_max_bytes`.
 * **Cost Formula**: `audio_hours_per_wall_hour = (audio_seconds * succeeded_requests) / wall_clock_seconds`; `cost_per_audio_hour = gpu_hourly_cost / audio_hours_per_wall_hour` (reported in `--currency`, e.g., `TWD/hr` on GPUTW).
 * **Provenance Tracking**: Records `provenance` (`git_commit`, `git_dirty`, `benchmark_timestamp_utc`, `audio_sha256`, `effective_config`, `config_sha256`, `model_revisions`, `runtime_versions`, `platform`, `device`) with automatic `.bundle_version.json` fallback when running inside exported bundles without `.git/`. CUDA Transformers reads `model.config._commit_hash` or falls back to local cache snapshot resolution (`local_files_only=True`, validated 40-char SHA; recording `null` when unavailable, e.g., remote vLLM servers), separate from the execution `backend` field.
-* **Stays on the GPU or stops**: For the two `*-cuda-senko` backends the run ends with an error, before any inference and without a summary, when an ASR weight is not on CUDA (`device_map="auto"` may offload to CPU) or Senko does not run on CUDA, whatever device was requested or reported. Senko must report `cuda` or `cuda:<nonnegative integer>`. A mismatch reports the requested, loader-resolved and actual devices. The summary's `devices` block records what was found.
+* **ASR and Senko device checks**: For the two `*-cuda-senko` backends the run ends with an error, before any inference and without a summary, when an ASR weight is not on CUDA (`device_map="auto"` may offload to CPU) or Senko does not run on CUDA, whatever device was requested or reported. Senko must report `cuda` or `cuda:<nonnegative integer>`. A mismatch reports the requested, loader-resolved and actual devices. The summary's `devices` block records what was found. This check does not cover individual feature extraction or clustering operations.
 * **Per-run results**: `warm_inference.per_run` lists every measured run's `processing_seconds`, `end_to_end_seconds` and `rtf` (processing seconds divided by the WAV's audio seconds). `--save-predictions` also writes each measured run next to the summary as `<summary stem>.run<N>.json`, in the shape `scripts/benchmark.py` writes, so `scripts/score.py` scores every run. `accuracy` in the summary covers the last measured run only (`accuracy.measured_run`). A failed run writes no summary and no predictions.
 * **Peak VRAM and its source**: `resources.peak_vram_source` says whether `peak_vram_bytes` is PyTorch's allocator peak since the reset before the measured runs (`torch_max_memory_allocated`; it excludes the CUDA context and non-PyTorch allocations), a single `nvidia-smi` snapshot, or the maximum of the `nvidia-smi` telemetry (`nvidia_smi_telemetry_max`, which for the vLLM backend is the only source that sees the server).
 * **Ground truth pairing**: A `--gt` file that names another audio file (`audio`) or another duration (`audio_seconds`) is refused before the models load.

@@ -149,9 +149,21 @@ Apple M4（32 GB），Cohere 6-bit + Senko。每組執行一次，處理時間�
 
 60 分鐘為兩場會議串接的壓力測試，僅用於觀察長音訊處理。部分切片共用音源，請勿合併計算平均準確率。
 
-**NVIDIA L4（CUDA `bfloat16` 摘要）**：在 Colab L4 上，啟用 `--cohere-guard` 修復了 `overlap_3m` 2B 的重複迴圈（CER `32.28% → 26.35%`、cpCER `38.50% → 32.00%`、插入錯誤 `100 → 37`），且在 `short_4m` 零退化；導入 chunk micro-batching（每批 16 chunks）後，25 分鐘 2B 峰值 Torch 顯存降低 `35.8%`（`9.043 → 5.805 GiB`），並排除 60 分鐘 `F.conv2d` 的 `canUse32BitIndexMath` 崩潰（2B 耗時 `73.18 s`、即時倍率 `49.2×`、Torch 顯存 `5.806 GiB`）。
+**NVIDIA L4 無防護基準（P-003B）**
 
-[完整 15 組 M4 結果、NVIDIA L4 實測數據與限制](./docs/benchmarks.md) 包含 pyannote、VibeVoice、Hybrid，以及同一基準下量測的 [M4](./docs/benchmarks.md#repetition-guard-opt-in) 與 [CUDA L4](./docs/benchmarks.md#cuda-repetition-guard-opt-in) 選用重複生成防護。[重現步驟](./docs/experiments.md) 可在本機產生預測與評分。公開報告只列彙總數據。
+兩個模型都搭配 Senko。每組暖機一次後測量三次，表中列出平均處理秒數與字元錯誤率（CER）。三次評分一致。M4 表格採單次測量，兩平台的模型精度和執行環境也不同。在 [L4 實測環境](./docs/experiments.md#p-003b-baseline) 中，Senko 使用 CPU 執行部分特徵提取與分群工作。
+
+| 切片 | Nano 秒 | Nano CER | 2B 秒 | 2B CER |
+|---|---:|---:|---:|---:|
+| `smoke_45s` | 1.52 | 45.16% | 2.92 | 29.03% |
+| `short_4m` | 3.48 | 19.84% | 5.57 | 14.78% |
+| `overlap_3m` | 6.09 | 37.94% | 6.72 | 32.28% |
+
+4 分鐘片段中，Nano 較快，2B 的 CER 低 5.06 個百分點。3 分鐘多人重疊片段中，2B 和 Nano 分別連續重複雙字片語 42 和 59 次。詳見[跨平台對照與限制](./docs/benchmarks.md#p-003b-comparison-with-m4)。
+
+**後續 L4 實驗**　在另一批啟用 `--cohere-guard` 的測試中，重疊片段的 2B CER 從 32.28% 降至 26.35%，插入錯誤從 100 次降至 37 次。Nano 保留原文，CER 維持 37.94%。另以每批 16 個音訊分塊執行 2B，25 分鐘片段的 Torch 峰值顯存降低 35.8%，60 分鐘合成壓測耗時 73.18 秒。
+
+[完整 15 組 M4 結果、NVIDIA L4 實測數據與限制](./docs/benchmarks.md) 包含 pyannote、VibeVoice、Hybrid，以及分別在兩個平台量測的 [M4](./docs/benchmarks.md#repetition-guard-opt-in) 與 [CUDA L4](./docs/benchmarks.md#cuda-repetition-guard-opt-in) 選用重複生成防護。[重現步驟](./docs/experiments.md) 可在本機產生預測與評分。公開報告只列彙總數據。
 
 ---
 

@@ -79,11 +79,51 @@ The [Colab L4 runs](benchmarks.md#nvidia-l4-cuda-benchmarks) use [CUDA defaults]
 | Component | Recorded L4 configuration |
 |---|---|
 | GPU / Driver / CUDA | `NVIDIA L4` (`sm_89`, `22.03 GiB`), driver `580.82.07`, CUDA `12.9` |
-| Python / PyTorch | Python `3.12.3`, `torch 2.8.0+cu129` (`bfloat16`), `accelerate 1.16.0` |
-| `transformers` | `5.28.0.dev0` @ `142d60f16f83571a1704572afc3d257931da55d0` (chunk micro-batch size `16`) |
+| Python / PyTorch | Python `3.12.3`, `torch 2.8.0+cu129` (requested `bfloat16`), `accelerate 1.16.0` |
+| `transformers` | `5.28.0.dev0` @ `142d60f16f83571a1704572afc3d257931da55d0` |
 | Cohere 2B | `CohereLabs/cohere-transcribe-2.0` @ `e7a14c47621a0b2f905fe22e42f601ac0e218201`, clean |
 | Cohere Nano | `CohereLabs/cohere-transcribe-2.0-nano` @ `d99838e261282b5198596c33d7a106ca66230ff0`, clean |
 | Senko | `0.1.0` @ `1bcb09041bfa170b4a5a4b0af92f66eff76204d5`, CUDA, merged segments, `mer_cos=0.81` |
+
+### P-003B baseline
+
+For the historical baseline use [`840bfc4`](https://github.com/OceanChang0406/meeting-asr-benchmark/commit/840bfc4d3e671f1b8a46a0135f299ad6988cf687) and the three verified slices. That revision predates the CUDA guard, the 16-chunk batch limit and the cache-based revision lookup. The model IDs above came from the only snapshot for each model in the observed cache. The summaries recorded null revisions. Matching cache observations do not verify the weights loaded by each run.
+
+The Colab install of `senko[nvidia]` failed on `cuml-cu12`. The measured Linux environment used a separate Python 3.12 environment with `senko[nvidia-windows]` at the commit above and `pyannote-audio==3.4.0`. This extra omitted RAPIDS and `kaldifeat`, leaving CPU paths for clustering and feature extraction. ASR parameters were on `cuda:0` and Senko reported `cuda`. The loader requested BF16. The summaries did not measure parameter dtype.
+
+Run the following in Bash from the repository root with the GPU environment active and the public slices prepared. Use a new private output directory. Run one slice at a time, reviewing both models' scores and available resources before continuing. The launch shell set `HF_HUB_OFFLINE=1` for the last two slices. The benchmark clears this variable because the YAML sets `allow_online: true`. Downloads remained possible. To require cached weights, add `--no-allow-online` to the benchmark command and record the change.
+
+```bash
+export MPLBACKEND=Agg DISABLE_KERNEL_MAPPING=1 USE_HUB_KERNELS=NO
+export HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_XET=1
+results="$(mktemp -d)" || exit 1
+printf 'Private results directory %s\n' "$results"
+run_l4_slice() (
+  set -euo pipefail
+  slice="$1"
+  data=data/public/aishell4
+  python deploy/cuda/check_env.py --require-cuda --require-gpu "NVIDIA L4" --out "$results/env_check.json"
+  python scripts/prepare_aishell4.py --verify-only --manifest "$data/manifest.json" \
+    --slices smoke_45s short_4m overlap_3m
+  for model in nano 2b; do
+    group="$results/${model}-cuda-senko_${slice}"
+    mkdir "$group"
+    gt="$data/gt/${slice}_gt.json"
+    python scripts/gpu_benchmark.py --config configs/cuda_default.yaml \
+      --backend "cohere-${model}-cuda-senko" --audio "$data/audio/$slice.wav" --gt "$gt" \
+      --warmup-runs 1 --measure-runs 3 --save-predictions --out "$group/summary.json"
+    python scripts/score.py "$gt" "$group"/summary.run{1,2,3}.json \
+      --collar 0.25 --out "$group/score.json"
+  done
+)
+run_l4_slice smoke_45s
+```
+
+After checking the smoke results, run `HF_HUB_OFFLINE=1 run_l4_slice short_4m`. After checking the four-minute results, run `HF_HUB_OFFLINE=1 run_l4_slice overlap_3m` in the same shell. Keep individual predictions, scores, logs and environment files private. Publish only [aggregate results](benchmarks.md#p-003b-comparison-with-m4).
+
+### Later CUDA guard experiment
+
+Use a revision with CUDA guard support for the example below. The current implementation batches at most 16 chunks at a time by default.
 
 ```bash
 # Warm persistent L4 run with --cohere-guard and per-run saved predictions
@@ -112,6 +152,6 @@ python scripts/gpu_benchmark.py --config configs/cuda_default.yaml \
 ## 3. Fail-Fast Hardware & Provenance Guards
 
 - **GPU Gate (`--require-cuda`)**: `deploy/cuda/check_env.py --require-cuda` is invoked before downloading datasets or models in Colab L4 Steps 2, 3 and 4 and by default (`REQUIRE_CUDA=1`) in `deploy/cuda/run_gputw_benchmark.sh`, ensuring diagnostic JSON (`env_check.json`) is saved even when halting on missing CUDA. `--require-gpu "NVIDIA L4"` adds the GPU model: CUDA being available on another card also stops the run.
-- **On-GPU Check**: `scripts/gpu_benchmark.py` refuses to run a `cohere-*-cuda-senko` backend when an ASR weight sits outside CUDA or Senko does not run on CUDA, whatever device was requested or reported. The check runs right after loading, before the warmup, and leaves no summary.
-- **Data Gate**: `scripts/prepare_aishell4.py --verify-only` compares the slices on disk with the digests, durations and pairing in the published manifest. The Colab notebook rebuilds the slices and runs this check in Step 3; Step 4 repeats it against the manifest shipped in the bundle before any group is skipped or run, and never downloads.
+- **On-GPU Check**: `scripts/gpu_benchmark.py` refuses to run a `cohere-*-cuda-senko` backend when an ASR weight sits outside CUDA or Senko does not run on CUDA, whatever device was requested or reported. The check runs right after loading, before the warmup, and leaves no summary on failure. It does not check the device used by every internal Senko operation.
+- **Data Gate**: `scripts/prepare_aishell4.py --verify-only` compares the slices on disk with the digests, durations and pairing in the published manifest. The Colab notebook rebuilds the slices and runs this check in Step 3; Step 4 repeats it against the manifest shipped in the bundle before any group is skipped or run. This data check stays offline, though the model loader can still download weights.
 - **Provenance Separation**: Runtime weights revisions (`model_revisions`, read from `model.config._commit_hash` or resolved locally via `snapshot_download(..., local_files_only=True)` when `model.config._name_or_path` maps to a 40-char Hugging Face cache snapshot, or `null` when unavailable such as behind HTTP APIs) are stored separately from the software `backend` identifier, paired with `audio_sha256`, normalized `effective_config`, `config_sha256`, and verified repo commit / `.bundle_version.json` metadata.

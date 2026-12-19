@@ -149,7 +149,19 @@ Apple M4 (32 GB), Cohere 6-bit + Senko. One run per configuration. Processing ex
 
 The 60-minute input joins two meetings for stress testing only. Several slices share source audio, so avoid pooling their accuracy scores.
 
-**NVIDIA L4 (CUDA `bfloat16`, summary)**: On Colab L4, `--cohere-guard` fixed the `overlap_3m` 2B repetition loop (`32.28% → 26.35%` CER, `38.50% → 32.00%` cpCER, `100 → 37` insertions) with zero regression on `short_4m`. Chunk micro-batching (`max_chunks_per_batch=16`) lowered 25-minute 2B peak Torch VRAM by `35.8%` (`9.043` to `5.805 GiB`) and prevented `canUse32BitIndexMath` crashes in `F.conv2d` on `long_60m_synthetic` (`73.18 s`, `49.2×` real time, `5.806 GiB` Torch VRAM).
+**NVIDIA L4 baseline without the repetition guard (P-003B)**
+
+Both models used Senko. Each row shows mean processing time after one warmup per model. All three measured runs per model gave the same scores. The M4 table uses single runs with different model precision and software. The [measured L4 environment](./docs/experiments.md#p-003b-baseline) used CPU paths for Senko feature extraction and clustering.
+
+| Slice | Nano s | Nano CER | 2B s | 2B CER |
+|---|---:|---:|---:|---:|
+| `smoke_45s` | 1.52 | 45.16% | 2.92 | 29.03% |
+| `short_4m` | 3.48 | 19.84% | 5.57 | 14.78% |
+| `overlap_3m` | 6.09 | 37.94% | 6.72 | 32.28% |
+
+On the four-minute clip, Nano was faster and 2B had a 5.06 percentage point advantage in CER. On the high-overlap clip, 2B and Nano repeated two-character phrases 42 and 59 times respectively. See the [M4 comparison and limitations](./docs/benchmarks.md#p-003b-comparison-with-m4).
+
+**Later L4 experiments** with `--cohere-guard` on the high-overlap clip recorded a drop in 2B CER from 32.28% to 26.35% and in insertions from 100 to 37. Nano kept the original text and its CER stayed at 37.94%. Processing 16 chunks per batch reduced 2B peak Torch memory by 35.8% on the 25-minute meeting and completed the 60-minute synthetic stress test in 73.18 s.
 
 [All 15 M4 runs, full NVIDIA L4 tables, and limitations](./docs/benchmarks.md) cover pyannote, VibeVoice, Hybrid, and both [M4](./docs/benchmarks.md#repetition-guard-opt-in) and [CUDA L4](./docs/benchmarks.md#cuda-repetition-guard-opt-in) repetition guards. [Reproduce the runs](./docs/experiments.md) locally. The report publishes aggregate metrics only.
 
