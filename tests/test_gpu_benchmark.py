@@ -2125,5 +2125,989 @@ class TestRound2IntegrityChecks(unittest.TestCase):
             self.assertTrue((root / "content" / "p003b_results.tar.gz").is_file())
 
 
+def _write_tone_wav(path: Path, *, seconds: float = 1.0, amplitude: int = 8000) -> None:
+    import struct
+    import wave
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(struct.pack("<h", amplitude) * int(seconds * 16000))
+
+
+class _LoopbackHttpServer:
+    """Context manager running an isolated 127.0.0.1 HTTP server on an ephemeral port."""
+
+    def __init__(self, handler_cls) -> None:
+        from http.server import ThreadingHTTPServer
+        import threading
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_LoopbackHttpServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self._thread.join(timeout=2.0)
+
+
+class TestP006AOfflinePreflight(unittest.TestCase):
+    """P-006A isolated offline tests for A-01, A-03, A-04, and A-05 (no real Docker/GPU/HTTP)."""
+
+    def test_a01_start_vllm_cohere_stub_covers_ready_wrong_model_health_exit_and_timeout(self):
+        from http.server import BaseHTTPRequestHandler
+
+        state = {"health": 200, "models": {"data": [{"id": "cohere"}]}}
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/health":
+                    self.send_response(state["health"])
+                    self.end_headers()
+                    return
+                if self.path == "/v1/models":
+                    body = json.dumps(state["models"]).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        def run_stub(running: str, port: int, *, wait_sec: int = 2) -> subprocess.CompletedProcess:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                td = Path(tmpdir)
+                bin_dir = td / "bin"
+                bin_dir.mkdir()
+                fake_docker = bin_dir / "docker"
+                fake_docker.write_text(
+                    "#!/usr/bin/env bash\n"
+                    'case "$1" in\n'
+                    '  ps) echo "" ;;\n'
+                    '  run) echo "fake-cid" ;;\n'
+                    f'  inspect) echo "{running}" ;;\n'
+                    '  logs) echo "fake-logs" ;;\n'
+                    '  rm) exit 0 ;;\n'
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                fake_docker.chmod(0o755)
+                env = {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin",
+                    "PYTHON_BIN": sys.executable,
+                    "REQUIRE_CUDA": "0",
+                    "HF_HOME": str(td / "hf"),
+                    "VLLM_ENV_CHECK_OUT": str(td / "env.json"),
+                    "VLLM_PORT": str(port),
+                    "VLLM_PROBE_HOST": "127.0.0.1",
+                    "VLLM_SERVED_NAME": "cohere",
+                    "VLLM_WAIT_TIMEOUT_SEC": str(wait_sec),
+                    "VLLM_WAIT_POLL_INTERVAL_SEC": "0.1",
+                }
+                return subprocess.run(
+                    ["bash", "deploy/cuda/start_vllm_cohere.sh"],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+        with _LoopbackHttpServer(_Handler) as srv:
+            # Ready
+            state["health"] = 200
+            state["models"] = {"data": [{"id": "cohere"}]}
+            ok = run_stub("true", srv.port, wait_sec=2)
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr + ok.stdout)
+            self.assertIn("is READY", ok.stdout)
+
+            # Wrong served model -> timeout
+            state["models"] = {"data": [{"id": "wrong-model"}]}
+            bad_model = run_stub("true", srv.port, wait_sec=1)
+            self.assertNotEqual(bad_model.returncode, 0)
+            self.assertIn("failed health check", bad_model.stderr)
+
+            # Health failure -> timeout
+            state["health"] = 503
+            state["models"] = {"data": [{"id": "cohere"}]}
+            bad_health = run_stub("true", srv.port, wait_sec=1)
+            self.assertNotEqual(bad_health.returncode, 0)
+            self.assertIn("failed health check", bad_health.stderr)
+
+            # Container stops unexpectedly
+            exited = run_stub("false", srv.port, wait_sec=2)
+            self.assertNotEqual(exited.returncode, 0)
+            self.assertIn("stopped unexpectedly", exited.stderr)
+
+    def test_a01_vllm_http_contract_and_verbose_words_validation(self):
+        import time
+        from http.server import BaseHTTPRequestHandler
+        import requests
+        from src.asr.cohere_vllm import parse_openai_verbose_words, transcribe_cohere_vllm_http
+
+        mode = {"kind": "ok"}
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                kind = mode["kind"]
+                if kind == "sleep":
+                    time.sleep(0.35)
+                if kind == "http500":
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                if kind == "bad_json":
+                    body = b"{not-json"
+                elif kind == "list_json":
+                    body = b'["unexpected"]'
+                else:
+                    body = json.dumps(
+                        {
+                            "text": "你好",
+                            "words": [
+                                {"word": "你", "start": 0.1, "end": 0.3},
+                                {"word": "好", "start": 0.3, "end": 0.6},
+                            ],
+                        }
+                    ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except BrokenPipeError:
+                    pass
+
+            def log_message(self, format, *args):
+                return
+
+        with tempfile.TemporaryDirectory() as tmpdir, _LoopbackHttpServer(_Handler) as srv:
+            wav = Path(tmpdir) / "s.wav"
+            _write_tone_wav(wav, seconds=1.0)
+
+            res = transcribe_cohere_vllm_http(wav, base_url=srv.base_url, model="cohere", timeout=2.0)
+            self.assertEqual(res["text"], "你好")
+            self.assertEqual(len(res["words"]), 2)
+
+            mode["kind"] = "sleep"
+            with self.assertRaises(requests.exceptions.ReadTimeout):
+                transcribe_cohere_vllm_http(wav, base_url=srv.base_url, timeout=0.05)
+
+            mode["kind"] = "http500"
+            with self.assertRaises(requests.exceptions.HTTPError):
+                transcribe_cohere_vllm_http(wav, base_url=srv.base_url, timeout=2.0)
+
+            mode["kind"] = "bad_json"
+            with self.assertRaises(ValueError):
+                transcribe_cohere_vllm_http(wav, base_url=srv.base_url, timeout=2.0)
+
+            mode["kind"] = "list_json"
+            with self.assertRaisesRegex(ValueError, "Expected JSON object"):
+                transcribe_cohere_vllm_http(wav, base_url=srv.base_url, timeout=2.0)
+
+        for bad_payload in (
+            {"words": [None]},
+            {"words": "not-a-list"},
+            {"words": [{"word": "a", "start": 0.1, "end": float("nan")}]},
+            {"words": [{"word": "a", "start": float("inf"), "end": 0.5}]},
+            {"words": [{"word": "a", "start": True, "end": 0.5}]},
+        ):
+            with self.subTest(payload=bad_payload), self.assertRaises(ValueError):
+                parse_openai_verbose_words(bad_payload)
+
+    def test_a03_concurrency_overlap_serialization_failures_and_empty_outputs(self):
+        import threading
+        import time
+
+        # 1) True ASR overlap in asr-only mode (Senko never called) + serialized Senko in end-to-end
+        lock = threading.Lock()
+        asr_active = {"now": 0, "max": 0}
+        senko_active = {"now": 0, "max": 0, "calls": 0}
+        both_in_asr = threading.Barrier(2, timeout=2.0)
+
+        def overlapping_vllm(audio, **kwargs):
+            with lock:
+                asr_active["now"] += 1
+                asr_active["max"] = max(asr_active["max"], asr_active["now"])
+            try:
+                try:
+                    both_in_asr.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                time.sleep(0.02)
+            finally:
+                with lock:
+                    asr_active["now"] -= 1
+            return {
+                "text": "測試",
+                "words": [{"text": "測", "start": 0.1, "end": 0.3}, {"text": "試", "start": 0.3, "end": 0.5}],
+                "asr_seconds": 0.02,
+            }
+
+        def tracked_senko(diar, audio, **kwargs):
+            with lock:
+                senko_active["calls"] += 1
+                senko_active["now"] += 1
+                senko_active["max"] = max(senko_active["max"], senko_active["now"])
+            try:
+                time.sleep(0.02)
+            finally:
+                with lock:
+                    senko_active["now"] -= 1
+            return {
+                "diarization_seconds": 0.02,
+                "selected_turns": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"}],
+                "senko_version": "0.1.0",
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tone = Path(tmpdir) / "tone.wav"
+            silent = Path(tmpdir) / "silent.wav"
+            _write_tone_wav(tone, seconds=1.0, amplitude=8000)
+            _write_silent_wav(silent, seconds=1.0)
+
+            with (
+                patch("scripts.gpu_benchmark.transcribe_cohere_vllm_http", side_effect=overlapping_vllm),
+                patch("scripts.gpu_benchmark.run_senko_diarization", side_effect=tracked_senko),
+            ):
+                asr_res = run_concurrency_sweep(
+                    tone, 1.0, [2], modes=["asr-only"], requests_per_level=2, diarizer="DIAR", gpu_query_fn=lambda: None
+                )
+            self.assertGreaterEqual(asr_active["max"], 2)
+            self.assertEqual(senko_active["calls"], 0)
+            self.assertEqual(asr_res["asr-only"][0]["success_rate"], 1.0)
+
+            both_in_asr.reset()
+            with (
+                patch("scripts.gpu_benchmark.transcribe_cohere_vllm_http", side_effect=overlapping_vllm),
+                patch("scripts.gpu_benchmark.run_senko_diarization", side_effect=tracked_senko),
+            ):
+                e2e_res = run_concurrency_sweep(
+                    tone, 1.0, [2], modes=["end-to-end"], requests_per_level=4, diarizer="DIAR", gpu_query_fn=lambda: None
+                )
+            self.assertEqual(senko_active["max"], 1)
+            self.assertEqual(senko_active["calls"], 4)
+            self.assertEqual(e2e_res["end-to-end"][0]["succeeded"] + e2e_res["end-to-end"][0]["failed"], 4)
+
+            # 2) Non-silent empty ASR & speech without words fail; silent empty ASR passes
+            with patch(
+                "scripts.gpu_benchmark.transcribe_cohere_vllm_http",
+                return_value={"text": "", "words": [], "asr_seconds": 0.01},
+            ):
+                empty_fail = run_concurrency_sweep(
+                    tone, 1.0, [2], modes=["asr-only"], requests_per_level=2, gpu_hourly_cost=45.0, gpu_query_fn=lambda: None
+                )["asr-only"][0]
+            self.assertEqual((empty_fail["succeeded"], empty_fail["failed"]), (0, 2))
+            self.assertEqual(empty_fail["audio_hours_per_wall_hour"], 0.0)
+            self.assertIsNone(empty_fail["cost_per_audio_hour"])
+
+            with patch(
+                "scripts.gpu_benchmark.transcribe_cohere_vllm_http",
+                return_value={"text": "你好", "words": [], "asr_seconds": 0.01},
+            ):
+                no_words_fail = run_concurrency_sweep(
+                    tone, 1.0, [2], modes=["asr-only"], requests_per_level=2, gpu_query_fn=lambda: None
+                )["asr-only"][0]
+            self.assertEqual((no_words_fail["succeeded"], no_words_fail["failed"]), (0, 2))
+
+            with patch(
+                "scripts.gpu_benchmark.transcribe_cohere_vllm_http",
+                return_value={"text": "", "words": [], "asr_seconds": 0.01},
+            ):
+                silent_ok = run_concurrency_sweep(
+                    silent, 1.0, [2], modes=["asr-only"], requests_per_level=2, gpu_query_fn=lambda: None
+                )["asr-only"][0]
+            self.assertEqual((silent_ok["succeeded"], silent_ok["failed"]), (2, 0))
+
+            # 3) Partial failure: succeeded + failed == total
+            calls = {"n": 0}
+
+            def flaky_vllm(audio, **kwargs):
+                with lock:
+                    calls["n"] += 1
+                    idx = calls["n"]
+                if idx == 2:
+                    raise TimeoutError("simulated timeout")
+                return {
+                    "text": "測試",
+                    "words": [{"text": "測", "start": 0.1, "end": 0.3}, {"text": "試", "start": 0.3, "end": 0.5}],
+                    "asr_seconds": 0.01,
+                }
+
+            with patch("scripts.gpu_benchmark.transcribe_cohere_vllm_http", side_effect=flaky_vllm):
+                partial = run_concurrency_sweep(
+                    tone, 1.0, [2], modes=["asr-only"], requests_per_level=4, gpu_hourly_cost=45.0, gpu_query_fn=lambda: None
+                )["asr-only"][0]
+            self.assertEqual((partial["succeeded"], partial["failed"], partial["total_requests"]), (3, 1, 4))
+            self.assertEqual(partial["success_rate"], 0.75)
+
+    def test_a04_segmented_cli_drill_resume_skip_and_reject(self):
+        from scripts.gpu_benchmark import expected_config_for_argv, group_status
+        from scripts.prepare_aishell4 import sha256_file
+
+        def fake_vllm(audio, **kwargs):
+            return {
+                "text": "你好",
+                "words": [{"text": "你", "start": 0.1, "end": 0.3}, {"text": "好", "start": 0.3, "end": 0.5}],
+                "asr_seconds": 0.01,
+                "alignment_fallbacks": [],
+                "asr_non_punct_chars": 2,
+            }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wav = root / "smoke_45s.wav"
+            _write_tone_wav(wav, seconds=1.0)
+            audio_sha = sha256_file(wav)
+
+            run_plan = [("asr-only", 1), ("asr-only", 2), ("end-to-end", 1), ("end-to-end", 2)]
+            saved_hashes: dict[tuple[str, int], str] = {}
+
+            for mode, level in run_plan:
+                gdir = root / f"conc_{mode}_c{level}"
+                out = gdir / "summary.json"
+                argv = [
+                    "--config", str(REPO_ROOT / "configs/cuda_default.yaml"),
+                    "--backend", "cohere-2b-vllm-senko",
+                    "--audio", str(wav),
+                    "--warmup-runs", "0",
+                    "--measure-runs", "1",
+                    "--concurrency", str(level),
+                    "--concurrency-mode", mode,
+                    "--requests-per-level", "2",
+                    "--out", str(out),
+                ]
+                _, exp_cfg_sha = expected_config_for_argv(argv)
+                self.assertEqual(
+                    group_status(
+                        gdir,
+                        backend="cohere-2b-vllm-senko",
+                        audio=wav.name,
+                        expected_audio_sha256=audio_sha,
+                        expected_config_sha256=exp_cfg_sha,
+                        expected_runs=(1,),
+                        require_predictions=False,
+                        expected_concurrency_modes=(mode,),
+                        expected_concurrency_levels=(level,),
+                    ),
+                    ("absent", []),
+                )
+                with (
+                    patch("scripts.gpu_benchmark.transcribe_cohere_vllm_http", side_effect=fake_vllm),
+                    patch("scripts.gpu_benchmark.load_senko_diarizer", return_value=(SimpleNamespace(device="cuda"), "cuda", 0.05)),
+                    patch("scripts.gpu_benchmark.run_senko_diarization", return_value={"diarization_seconds": 0.01, "selected_turns": [{"start": 0.0, "end": 1.0, "speaker": "S0"}], "senko_version": "0.1.0"}),
+                    patch("scripts.gpu_benchmark.GpuTelemetryMonitor", _NoTelemetry),
+                    patch("scripts.gpu_benchmark._read_cuda_peak_vram", return_value=(None, None)),
+                    patch.object(sys, "argv", ["gpu_benchmark.py", *argv]),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    gpu_benchmark_main()
+
+                saved_hashes[(mode, level)] = sha256_file(out)
+                self.assertEqual(
+                    group_status(
+                        gdir,
+                        backend="cohere-2b-vllm-senko",
+                        audio=wav.name,
+                        expected_audio_sha256=audio_sha,
+                        expected_config_sha256=exp_cfg_sha,
+                        expected_runs=(1,),
+                        require_predictions=False,
+                        expected_concurrency_modes=(mode,),
+                        expected_concurrency_levels=(level,),
+                    ),
+                    ("complete", []),
+                )
+                # Config mismatch (wrong level) must be rejected
+                st, _ = group_status(
+                    gdir,
+                    backend="cohere-2b-vllm-senko",
+                    audio=wav.name,
+                    expected_audio_sha256=audio_sha,
+                    expected_config_sha256=exp_cfg_sha,
+                    expected_runs=(1,),
+                    require_predictions=False,
+                    expected_concurrency_modes=(mode,),
+                    expected_concurrency_levels=(99,),
+                )
+                self.assertEqual(st, "broken")
+
+            # Confirm earlier summaries stayed byte-identical
+            for (mode, level), digest in saved_hashes.items():
+                self.assertEqual(sha256_file(root / f"conc_{mode}_c{level}" / "summary.json"), digest)
+
+    def test_a05_cost_arithmetic_and_zero_success_or_missing_price(self):
+        # 45s audio, 3 of 4 succeeded, 30s wall clock -> 4.5 audio hr / wall hr; at 45 TWD/hr -> 10 TWD/audio-hr
+        res = compute_throughput_and_cost(
+            total_audio_seconds=45.0 * 3,
+            wall_clock_seconds=30.0,
+            gpu_hourly_cost=45.0,
+        )
+        self.assertEqual(res["audio_hours_per_wall_hour"], 4.5)
+        self.assertEqual(res["cost_per_audio_hour"], 10.0)
+
+        no_ok = compute_throughput_and_cost(
+            total_audio_seconds=0.0,
+            wall_clock_seconds=30.0,
+            gpu_hourly_cost=45.0,
+        )
+        self.assertEqual(no_ok["audio_hours_per_wall_hour"], 0.0)
+        self.assertIsNone(no_ok["cost_per_audio_hour"])
+
+        no_price = compute_throughput_and_cost(
+            total_audio_seconds=45.0 * 3,
+            wall_clock_seconds=30.0,
+            gpu_hourly_cost=None,
+        )
+        self.assertEqual(no_price["audio_hours_per_wall_hour"], 4.5)
+        self.assertIsNone(no_price["cost_per_audio_hour"])
+
+    def _extract_runbook_helpers(self) -> str:
+        readme = (Path(__file__).resolve().parent.parent / "deploy" / "cuda" / "README.md").read_text(encoding="utf-8")
+        marker = "run_guarded_group() {"
+        self.assertIn(marker, readme)
+        start = readme.index(marker)
+        end = readme.index("\n```", start)
+        return readme[start:end]
+
+    def test_r1_01_doc_runbook_helpers_guard_skip_and_refuse_overwrite(self):
+        helpers = self._extract_runbook_helpers()
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sim = Path(tmpdir) / "sim"
+            audio_dir = sim / "data" / "public" / "aishell4" / "audio"
+            gt_dir = sim / "data" / "public" / "aishell4" / "gt"
+            audio_dir.mkdir(parents=True)
+            gt_dir.mkdir(parents=True)
+            wav = audio_dir / "smoke_45s.wav"
+            gt = gt_dir / "smoke_45s_gt.json"
+            _write_tone_wav(wav, seconds=1.0)
+            _write_synthetic_gt(gt, seconds=1.0)
+            (sim / "configs").symlink_to(repo_root / "configs", target_is_directory=True)
+
+            out_dir = sim / "out"
+            out_dir.mkdir()
+            calls_log = sim / "calls.log"
+            stub_bin = sim / "bin"
+            stub_bin.mkdir()
+            stub_py = stub_bin / "python"
+            stub_py.write_text(
+                f"""#!{sys.executable}
+import contextlib, io, runpy, sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+REPO = Path({str(repo_root)!r})
+CALLS = Path({str(calls_log)!r})
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests"))
+
+args = sys.argv[1:]
+if args and args[0] == "-":
+    code = sys.stdin.read()
+    sys.argv = args
+    exec(compile(code, "<runbook_helper>", "exec"), {{"__name__": "__main__"}})
+elif args and args[0] == "scripts/gpu_benchmark.py":
+    with CALLS.open("a", encoding="utf-8") as fh:
+        fh.write("gpu_benchmark " + " ".join(args[1:]) + "\\n")
+    import scripts.gpu_benchmark as g
+    import test_gpu_benchmark as t
+    backend = args[args.index("--backend") + 1]
+    if backend in ("cohere-2b-cuda-senko", "cohere-nano-cuda-senko"):
+        t._run_cli(args[1:], t._FakeCudaStack(), vram=(None, None), telemetry=t._NO_SAMPLES)
+    else:
+        with (
+            patch.object(g, "transcribe_cohere_vllm_http", return_value=dict(text="hi", words=[dict(text="hi", start=0.1, end=0.4)], asr_non_punct_chars=2, alignment_fallbacks=[], asr_seconds=0.01)),
+            patch.object(g, "load_senko_diarizer", return_value=(SimpleNamespace(device="cuda"), "cuda", 0.05)),
+            patch.object(g, "run_senko_diarization", return_value=dict(diarization_seconds=0.01, selected_turns=[dict(start=0.0, end=1.0, speaker="S0")], senko_version="0.1.0")),
+            patch.object(g, "GpuTelemetryMonitor", t._NoTelemetry),
+            patch.object(g, "_read_cuda_peak_vram", return_value=(None, None)),
+            patch.object(sys, "argv", ["gpu_benchmark.py", *args[1:]]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            g.main()
+elif args and args[0] == "scripts/score.py":
+    with CALLS.open("a", encoding="utf-8") as fh:
+        fh.write("score " + " ".join(args[1:]) + "\\n")
+    sys.argv = [str(REPO / "scripts" / "score.py"), *args[1:]]
+    runpy.run_path(str(REPO / "scripts" / "score.py"), run_name="__main__")
+else:
+    raise SystemExit(f"unexpected stub args: {{args!r}}")
+""",
+                encoding="utf-8",
+            )
+            stub_py.chmod(0o755)
+            base_env = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}"}
+            env = {**base_env, "OUT": str(out_dir)}
+
+            def run_bash(snippet: str, *, use_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", "-c", f"set -eu\n{helpers}\n{snippet}"],
+                    cwd=str(sim),
+                    env=use_env or env,
+                    capture_output=True,
+                    text=True,
+                )
+
+            def read_new_calls(start_idx: int) -> tuple[int, int]:
+                lines = calls_log.read_text(encoding="utf-8").splitlines()[start_idx:] if calls_log.exists() else []
+                bench = sum(1 for line in lines if line.startswith("gpu_benchmark "))
+                score = sum(1 for line in lines if line.startswith("score "))
+                return bench, score
+
+            def snapshot_dir(d: Path) -> dict[str, tuple[bytes, int]]:
+                return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(d.iterdir()) if p.is_file()}
+
+            def assert_valid_score(score_path: Path, expected_pred_name: str) -> None:
+                data = json.loads(score_path.read_text(encoding="utf-8"))
+                self.assertEqual(data["gt"], gt.name)
+                rows = data["results"]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["file"], expected_pred_name)
+                for key in ("cer", "cpcer", "der_collar", "der_strict"):
+                    self.assertIsInstance(rows[0][key], dict)
+
+            def assert_no_double_score(d: Path) -> None:
+                self.assertEqual([p.name for p in d.glob("*.score.score.json")], [])
+
+            # 0) Unset or empty OUT must stop cleanly without creating any directory/file.
+            for label, bad_env in (
+                ("unset_out", {k: v for k, v in base_env.items() if k != "OUT"}),
+                ("empty_out", {**base_env, "OUT": ""}),
+            ):
+                with self.subTest(case=label):
+                    for cmd in (
+                        "run_p006b_group cohere-2b-cuda-senko smoke_45s off 16 1 3",
+                        "run_p006c_single cohere-2b-vllm-senko smoke_45s",
+                        "run_p006c_level probe smoke_45s asr-only 1 2 12.0",
+                    ):
+                        res = run_bash(cmd, use_env=bad_env)
+                        self.assertNotEqual(res.returncode, 0)
+                        self.assertIn("OUT", res.stderr)
+            self.assertEqual(list(out_dir.iterdir()), [])
+            self.assertFalse(calls_log.exists())
+
+            # 1) Full B (3 runs) and C single (1 run) lifecycle with REAL scripts/score.py
+            for label, cmd, gdir, n_runs in (
+                (
+                    "p006b_3runs",
+                    "run_p006b_group cohere-2b-cuda-senko smoke_45s off 16 1 3",
+                    out_dir / "p006b_2b-cuda-senko_smoke_45s_goff_b16",
+                    3,
+                ),
+                (
+                    "p006c_single_1run",
+                    "run_p006c_single cohere-2b-vllm-senko smoke_45s",
+                    out_dir / "single_cohere-2b-vllm-senko_smoke_45s",
+                    1,
+                ),
+            ):
+                with self.subTest(flow=label):
+                    # First run: bench=1, scorer=n_runs
+                    c0 = len(calls_log.read_text(encoding="utf-8").splitlines()) if calls_log.exists() else 0
+                    r1 = run_bash(cmd)
+                    self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+                    self.assertEqual(read_new_calls(c0), (1, n_runs))
+                    for n in range(1, n_runs + 1):
+                        assert_valid_score(gdir / f"summary.run{n}.score.json", f"summary.run{n}.json")
+                    assert_no_double_score(gdir)
+                    snap_first = snapshot_dir(gdir)
+
+                    # Full replay: bench=0, scorer=0, file list + SHA-256 + mtime unchanged
+                    c1 = len(calls_log.read_text(encoding="utf-8").splitlines())
+                    r2 = run_bash(cmd)
+                    self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+                    self.assertIn("SKIP complete", r2.stdout)
+                    self.assertIn("SKIP score complete", r2.stdout)
+                    self.assertEqual(read_new_calls(c1), (0, 0))
+                    self.assertEqual(snapshot_dir(gdir), snap_first)
+                    assert_no_double_score(gdir)
+
+                    # Missing 1 score file: bench=0, scorer=1, only missing file recreated
+                    target_n = 2 if n_runs == 3 else 1
+                    target_score = gdir / f"summary.run{target_n}.score.json"
+                    target_score.unlink()
+                    snap_before_rescore = snapshot_dir(gdir)
+                    c2 = len(calls_log.read_text(encoding="utf-8").splitlines())
+                    r3 = run_bash(cmd)
+                    self.assertEqual(r3.returncode, 0, msg=r3.stderr)
+                    self.assertEqual(read_new_calls(c2), (0, 1))
+                    assert_valid_score(target_score, f"summary.run{target_n}.json")
+                    assert_no_double_score(gdir)
+                    snap_after_rescore = snapshot_dir(gdir)
+                    for fname, meta in snap_before_rescore.items():
+                        self.assertEqual(snap_after_rescore[fname], meta)
+
+                    # Independent error case A: corrupt score -> bench=0, scorer=0, non-zero exit, preserved
+                    orig_score_bytes = target_score.read_bytes()
+                    target_score.write_text("{not valid json", encoding="utf-8")
+                    snap_corrupt = snapshot_dir(gdir)
+                    c3 = len(calls_log.read_text(encoding="utf-8").splitlines())
+                    r_bad_json = run_bash(cmd)
+                    self.assertNotEqual(r_bad_json.returncode, 0)
+                    self.assertEqual(read_new_calls(c3), (0, 0))
+                    self.assertEqual(snapshot_dir(gdir), snap_corrupt)
+                    assert_no_double_score(gdir)
+
+                    # Independent error case B: mismatched score (wrong gt) -> bench=0, scorer=0, preserved
+                    parsed = json.loads(orig_score_bytes.decode("utf-8"))
+                    parsed["gt"] = "other_gt.json"
+                    target_score.write_text(json.dumps(parsed), encoding="utf-8")
+                    snap_mismatch = snapshot_dir(gdir)
+                    c4 = len(calls_log.read_text(encoding="utf-8").splitlines())
+                    r_mismatch = run_bash(cmd)
+                    self.assertNotEqual(r_mismatch.returncode, 0)
+                    self.assertEqual(read_new_calls(c4), (0, 0))
+                    self.assertEqual(snapshot_dir(gdir), snap_mismatch)
+                    assert_no_double_score(gdir)
+
+                    # Restore valid score, then independent error case C: missing prediction -> bench=0, scorer=0
+                    target_score.write_bytes(orig_score_bytes)
+                    pred_path = gdir / f"summary.run{target_n}.json"
+                    pred_bytes = pred_path.read_bytes()
+                    pred_path.unlink()
+                    snap_no_pred = snapshot_dir(gdir)
+                    c5 = len(calls_log.read_text(encoding="utf-8").splitlines())
+                    r_no_pred = run_bash(cmd)
+                    self.assertNotEqual(r_no_pred.returncode, 0)
+                    self.assertEqual(read_new_calls(c5), (0, 0))
+                    self.assertEqual(snapshot_dir(gdir), snap_no_pred)
+                    assert_no_double_score(gdir)
+                    pred_path.write_bytes(pred_bytes)
+
+            # Both backends use the same GT and prediction filenames.
+            cuda_score = out_dir / "p006b_2b-cuda-senko_smoke_45s_goff_b16" / "summary.run1.score.json"
+            single_dir = out_dir / "single_cohere-2b-vllm-senko_smoke_45s"
+            score = single_dir / "summary.run1.score.json"
+            original = score.read_bytes()
+            empty = json.loads(original)
+            empty["results"][0].update(cer={}, cpcer={}, der_collar={}, der_strict={})
+            for case, invalid in (
+                ("wrong_backend", cuda_score.read_bytes()),
+                ("empty_metrics", json.dumps(empty).encode()),
+            ):
+                with self.subTest(case=case):
+                    score.write_bytes(invalid)
+                    before = snapshot_dir(single_dir)
+                    start = len(calls_log.read_text(encoding="utf-8").splitlines())
+                    result = run_bash("run_p006c_single cohere-2b-vllm-senko smoke_45s")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("STOP broken score", result.stderr)
+                    self.assertEqual(read_new_calls(start), (0, 0))
+                    self.assertEqual(snapshot_dir(single_dir), before)
+            score.write_bytes(original)
+
+            # 2) Concurrency level guard regressions (probe vs full, replay skip, 2 -> 4 refuse overwrite)
+            c_idx = len(calls_log.read_text(encoding="utf-8").splitlines())
+            rc1 = run_bash("run_p006c_level probe smoke_45s end-to-end 1 2 12.0")
+            self.assertEqual(rc1.returncode, 0, msg=rc1.stderr)
+            self.assertEqual(read_new_calls(c_idx), (1, 0))
+            conc_sum = out_dir / "conc_probe_smoke_45s_end-to-end_c1" / "summary.json"
+            conc_bytes = conc_sum.read_bytes()
+
+            c_idx2 = len(calls_log.read_text(encoding="utf-8").splitlines())
+            rc2 = run_bash("run_p006c_level probe smoke_45s end-to-end 1 2 12.0")
+            self.assertEqual(rc2.returncode, 0, msg=rc2.stderr)
+            self.assertIn("SKIP complete", rc2.stdout)
+            self.assertEqual(read_new_calls(c_idx2), (0, 0))
+            self.assertEqual(conc_sum.read_bytes(), conc_bytes)
+
+            c_idx3 = len(calls_log.read_text(encoding="utf-8").splitlines())
+            rc3 = run_bash("run_p006c_level probe smoke_45s end-to-end 1 4 12.0")
+            self.assertNotEqual(rc3.returncode, 0)
+            self.assertIn("STOP broken", rc3.stderr)
+            self.assertEqual(read_new_calls(c_idx3), (0, 0))
+            self.assertEqual(conc_sum.read_bytes(), conc_bytes)
+
+            c_idx4 = len(calls_log.read_text(encoding="utf-8").splitlines())
+            rc4 = run_bash("run_p006c_level full smoke_45s asr-only 1 2 12.0")
+            self.assertEqual(rc4.returncode, 0, msg=rc4.stderr)
+            self.assertEqual(read_new_calls(c_idx4), (1, 0))
+
+    def test_r1_02_concurrency_summary_rejects_minimal_duplicate_wrong_count_and_all_failed(self):
+        from scripts.gpu_benchmark import expected_config_for_argv, group_status
+        from src.eval.provenance import compute_config_sha256
+        import contextlib
+        import hashlib
+        import io
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wav = root / "smoke.wav"
+            _write_tone_wav(wav, seconds=1.0)
+            audio_sha = hashlib.sha256(wav.read_bytes()).hexdigest()
+            gdir = root / "conc_e2e_c1"
+            gdir.mkdir()
+            sf = gdir / "summary.json"
+            argv = [
+                "--backend", "cohere-2b-vllm-senko",
+                "--audio", str(wav),
+                "--no-allow-online",
+                "--senko-device", "cuda",
+                "--warmup-runs", "0",
+                "--measure-runs", "1",
+                "--concurrency", "1",
+                "--concurrency-mode", "end-to-end",
+                "--requests-per-level", "4",
+                "--gpu-hourly-cost", "12.0",
+                "--out", str(sf),
+            ]
+            _, cfg_sha = expected_config_for_argv(argv)
+            with (
+                patch("scripts.gpu_benchmark.transcribe_cohere_vllm_http", return_value=dict(text="hi", words=[dict(text="hi", start=0.1, end=0.4)], asr_non_punct_chars=2, alignment_fallbacks=[], asr_seconds=0.01)),
+                patch("scripts.gpu_benchmark.load_senko_diarizer", return_value=(SimpleNamespace(device="cuda"), "cuda", 0.05)),
+                patch("scripts.gpu_benchmark.run_senko_diarization", return_value=dict(diarization_seconds=0.01, selected_turns=[dict(start=0.0, end=1.0, speaker="S0")], senko_version="0.1.0")),
+                patch("scripts.gpu_benchmark.GpuTelemetryMonitor", _NoTelemetry),
+                patch("scripts.gpu_benchmark._read_cuda_peak_vram", return_value=(None, None)),
+                patch.object(sys, "argv", ["gpu_benchmark.py", *argv]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                gpu_benchmark_main()
+
+            def check(expected_sha: str = cfg_sha):
+                return group_status(
+                    gdir,
+                    backend="cohere-2b-vllm-senko",
+                    audio=wav.name,
+                    expected_audio_sha256=audio_sha,
+                    expected_config_sha256=expected_sha,
+                    expected_runs=(1,),
+                    require_predictions=False,
+                    expected_concurrency_modes=("end-to-end",),
+                    expected_concurrency_levels=(1,),
+                )
+
+            self.assertEqual(check(), ("complete", []))
+            base = json.loads(sf.read_text(encoding="utf-8"))
+
+            mutations = {
+                "minimal": lambda d: d["concurrency_sweep"]["end-to-end"].__setitem__(
+                    0, {"concurrency": 1, "total_requests": 4, "succeeded": 4, "failed": 0}
+                ),
+                "duplicate": lambda d: d["concurrency_sweep"]["end-to-end"].append(
+                    dict(d["concurrency_sweep"]["end-to-end"][0])
+                ),
+                "wrong_explicit_request_count": lambda d: d["concurrency_sweep"]["end-to-end"][0].update(
+                    total_requests=1, succeeded=1, failed=0
+                ),
+                "all_failed": lambda d: d["concurrency_sweep"]["end-to-end"][0].update(
+                    succeeded=0, failed=4, success_rate=0.0, audio_hours_per_wall_hour=0.0, cost_per_audio_hour=None
+                ),
+            }
+            for label, mutate in mutations.items():
+                with self.subTest(case=label):
+                    data = json.loads(json.dumps(base))
+                    mutate(data)
+                    sf.write_text(json.dumps(data), encoding="utf-8")
+                    status, problems = check()
+                    self.assertEqual(status, "broken", msg=f"{label}: {problems}")
+
+            # Default requests_per_level=0 requires max(32, 4 * 1) == 32 requests.
+            def_data = json.loads(json.dumps(base))
+            def_data["provenance"]["effective_config"]["requests_per_level"] = 0
+            def_cfg_sha = compute_config_sha256(def_data["provenance"]["effective_config"])
+            def_data["provenance"]["config_sha256"] = def_cfg_sha
+            sf.write_text(json.dumps(def_data), encoding="utf-8")
+            status, problems = check(def_cfg_sha)
+            self.assertEqual(status, "broken")
+            self.assertIn("expected 32", "\n".join(problems))
+
+            # Partial failure with valid timing/throughput stays complete.
+            part_data = json.loads(json.dumps(base))
+            part_data["concurrency_sweep"]["end-to-end"][0].update(succeeded=3, failed=1, success_rate=0.75)
+            sf.write_text(json.dumps(part_data), encoding="utf-8")
+            self.assertEqual(check(), ("complete", []))
+
+            # success_rate consistency: 4/4 marked 0.0 -> broken; 4/4 marked 1.0 -> complete; 2/3 marked 0.6667 -> complete.
+            bad_sr = json.loads(json.dumps(base))
+            bad_sr["concurrency_sweep"]["end-to-end"][0]["success_rate"] = 0.0
+            sf.write_text(json.dumps(bad_sr), encoding="utf-8")
+            st, probs = check()
+            self.assertEqual(st, "broken")
+            self.assertIn("success_rate=0.0", "\n".join(probs))
+
+            ok_sr = json.loads(json.dumps(base))
+            ok_sr["concurrency_sweep"]["end-to-end"][0].update(total_requests=3, succeeded=2, failed=1, success_rate=0.6667)
+            ok_sr["provenance"]["effective_config"]["requests_per_level"] = 3
+            ok_sha = compute_config_sha256(ok_sr["provenance"]["effective_config"])
+            ok_sr["provenance"]["config_sha256"] = ok_sha
+            sf.write_text(json.dumps(ok_sr), encoding="utf-8")
+            self.assertEqual(check(ok_sha), ("complete", []))
+
+    def test_r1_03_invalid_and_whitespace_words_rejected_in_http_sweep(self):
+        from types import SimpleNamespace
+        from src.asr.cohere_vllm import parse_openai_verbose_words
+
+        with self.assertRaises(ValueError):
+            parse_openai_verbose_words({"words": [{"word": None, "start": 0.1, "end": 0.2}]})
+        with self.assertRaises(ValueError):
+            parse_openai_verbose_words({"words": [{"word": 123, "start": 0.1, "end": 0.2}]})
+        self.assertEqual(
+            parse_openai_verbose_words({"words": [{"word": "   ", "start": 0.1, "end": 0.2}]}),
+            [],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            tone = root / "tone.wav"
+            silent = root / "silent.wav"
+            _write_tone_wav(tone, seconds=1.0)
+            _write_silent_wav(silent, seconds=1.0)
+
+            for mode in ("asr-only", "end-to-end"):
+                for val in (None, "   "):
+                    with self.subTest(mode=mode, word=val):
+                        resp = SimpleNamespace(
+                            raise_for_status=lambda: None,
+                            json=lambda v=val: {"text": "", "words": [{"word": v, "start": 0.1, "end": 0.2}]},
+                        )
+                        with (
+                            patch("requests.post", return_value=resp),
+                            patch(
+                                "scripts.gpu_benchmark.run_senko_diarization",
+                                return_value={"selected_turns": [{"start": 0.0, "end": 1.0, "speaker": "S0"}]},
+                            ),
+                        ):
+                            row = run_concurrency_sweep(
+                                tone,
+                                1.0,
+                                [1],
+                                diarizer=object(),
+                                modes=[mode],
+                                requests_per_level=2,
+                                gpu_hourly_cost=12.0,
+                                gpu_query_fn=lambda: None,
+                            )[mode][0]
+                        self.assertEqual(row["succeeded"], 0)
+                        self.assertEqual(row["failed"], 2)
+                        self.assertEqual(row["audio_hours_per_wall_hour"], 0.0)
+                        self.assertIsNone(row["cost_per_audio_hour"])
+
+                # Legitimate silent WAV and non-speech marker still pass.
+                for label, wav_path, payload in (
+                    ("silent", silent, {"text": "", "words": []}),
+                    ("marker", tone, {"text": "[laughter]", "words": [{"word": "[laughter]", "start": 0.1, "end": 0.5}]}),
+                ):
+                    with self.subTest(mode=mode, case=label):
+                        resp = SimpleNamespace(raise_for_status=lambda: None, json=lambda p=payload: p)
+                        with (
+                            patch("requests.post", return_value=resp),
+                            patch(
+                                "scripts.gpu_benchmark.run_senko_diarization",
+                                return_value={"selected_turns": [{"start": 0.0, "end": 1.0, "speaker": "S0"}]},
+                            ),
+                        ):
+                            row = run_concurrency_sweep(
+                                wav_path,
+                                1.0,
+                                [1],
+                                diarizer=object(),
+                                modes=[mode],
+                                requests_per_level=2,
+                                gpu_query_fn=lambda: None,
+                            )[mode][0]
+                        self.assertEqual(row["succeeded"], 2)
+                        self.assertEqual(row["failed"], 0)
+
+    def test_r1_04_vllm_senko_cuda_device_enforced_in_cli_and_group_status(self):
+        from scripts.gpu_benchmark import expected_config_for_argv, group_status
+        import contextlib
+        import hashlib
+        import io
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wav = root / "smoke.wav"
+            _write_tone_wav(wav, seconds=1.0)
+            audio_sha = hashlib.sha256(wav.read_bytes()).hexdigest()
+
+            for label, actual_dev, expect_ok in (
+                ("cuda", "cuda", True),
+                ("cpu_mismatch", "cpu", False),
+                ("unreadable_none", None, False),
+            ):
+                with self.subTest(case=label):
+                    gdir = root / label
+                    gdir.mkdir()
+                    sf = gdir / "summary.json"
+                    argv = [
+                        "--backend", "cohere-2b-vllm-senko",
+                        "--audio", str(wav),
+                        "--no-allow-online",
+                        "--senko-device", "cuda",
+                        "--warmup-runs", "0",
+                        "--measure-runs", "1",
+                        "--out", str(sf),
+                    ]
+                    _, cfg_sha = expected_config_for_argv(argv)
+                    mock_diar = SimpleNamespace(device=actual_dev)
+                    ctx = (
+                        patch("scripts.gpu_benchmark.transcribe_cohere_vllm_http", return_value=dict(text="hi", words=[dict(text="hi", start=0.1, end=0.4)], asr_non_punct_chars=2, alignment_fallbacks=[], asr_seconds=0.01)),
+                        patch("scripts.gpu_benchmark.load_senko_diarizer", return_value=(mock_diar, "cuda", 0.05)),
+                        patch("scripts.gpu_benchmark.run_senko_diarization", return_value=dict(diarization_seconds=0.01, selected_turns=[dict(start=0.0, end=1.0, speaker="S0")], senko_version="0.1.0")),
+                        patch("scripts.gpu_benchmark.GpuTelemetryMonitor", _NoTelemetry),
+                        patch("scripts.gpu_benchmark._read_cuda_peak_vram", return_value=(None, None)),
+                        patch.object(sys, "argv", ["gpu_benchmark.py", *argv]),
+                        contextlib.redirect_stdout(io.StringIO()),
+                    )
+                    if expect_ok:
+                        with ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6]:
+                            gpu_benchmark_main()
+                        data = json.loads(sf.read_text(encoding="utf-8"))
+                        self.assertIsNone(data["devices"]["asr_parameter_devices"])
+                        self.assertEqual(data["devices"]["senko_device_actual"], "cuda")
+                        self.assertEqual(
+                            group_status(
+                                gdir,
+                                backend="cohere-2b-vllm-senko",
+                                audio=wav.name,
+                                expected_audio_sha256=audio_sha,
+                                expected_config_sha256=cfg_sha,
+                                expected_runs=(1,),
+                                require_predictions=False,
+                            ),
+                            ("complete", []),
+                        )
+                        # Tampering senko_device_actual to cpu or None must fail group_status
+                        for bad in ("cpu", None):
+                            tampered = json.loads(json.dumps(data))
+                            tampered["devices"]["senko_device_actual"] = bad
+                            sf.write_text(json.dumps(tampered), encoding="utf-8")
+                            st, _ = group_status(
+                                gdir,
+                                backend="cohere-2b-vllm-senko",
+                                audio=wav.name,
+                                expected_audio_sha256=audio_sha,
+                                expected_config_sha256=cfg_sha,
+                                expected_runs=(1,),
+                                require_predictions=False,
+                            )
+                            self.assertEqual(st, "broken")
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            with ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6]:
+                                gpu_benchmark_main()
+                        self.assertFalse(sf.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

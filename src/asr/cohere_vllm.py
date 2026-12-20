@@ -32,16 +32,39 @@ DEFAULT_CUDA_CHUNK_BATCH_SIZE = 16
 
 def parse_openai_verbose_words(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Normalize an OpenAI /v1/audio/transcriptions verbose_json response into word dicts."""
-    raw_words = payload.get("words") or []
+    if not isinstance(payload, dict):
+        raise ValueError("Expected JSON object in verbose_json response")
+    raw_words = payload.get("words")
+    if raw_words is None:
+        return []
+    if not isinstance(raw_words, list):
+        raise ValueError("Expected 'words' to be a list in verbose_json response")
     normalized: list[dict[str, Any]] = []
-    for item in raw_words:
-        if item.get("start") is None or item.get("end") is None:
+    for idx, item in enumerate(raw_words):
+        if not isinstance(item, dict):
+            raise ValueError(f"Malformed word entry at index {idx} in verbose_json response")
+        raw_start = item.get("start")
+        raw_end = item.get("end")
+        if raw_start is None or raw_end is None:
             continue
-        text = str(item.get("word") if "word" in item else item.get("text", ""))
-        if not text:
+        if (
+            isinstance(raw_start, bool)
+            or isinstance(raw_end, bool)
+            or not isinstance(raw_start, (int, float))
+            or not isinstance(raw_end, (int, float))
+        ):
+            raise ValueError(f"Non-numeric timestamp at word index {idx} in verbose_json response")
+        start = float(raw_start)
+        end = float(raw_end)
+        if not (math.isfinite(start) and math.isfinite(end)):
+            raise ValueError(f"Non-finite timestamp at word index {idx} in verbose_json response")
+        raw_text = item["word"] if "word" in item else item.get("text")
+        if raw_text is None or not isinstance(raw_text, str):
+            raise ValueError(f"Invalid word text at index {idx} in verbose_json response")
+        if not raw_text.strip():
             continue
-        start = float(item["start"])
-        end = max(start, float(item["end"]))
+        text = raw_text
+        end = max(start, end)
         normalized.append({"text": text, "start": round(start, 4), "end": round(end, 4)})
     return normalized
 
@@ -74,8 +97,13 @@ def transcribe_cohere_vllm_http(
     resp.raise_for_status()
     asr_seconds = perf_counter() - started
     payload = resp.json()
+    if not isinstance(payload, dict):
+        raise ValueError("Expected JSON object from vLLM transcription endpoint")
+    raw_text = payload.get("text")
+    if raw_text is not None and not isinstance(raw_text, str):
+        raise ValueError("Expected string 'text' field from vLLM transcription endpoint")
 
-    text = str(payload.get("text", ""))
+    text = raw_text or ""
     words = parse_openai_verbose_words(payload)
     return {
         "text": text,

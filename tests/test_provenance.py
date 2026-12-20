@@ -222,6 +222,108 @@ class TestProvenanceAndCompatibility(unittest.TestCase):
                 {"CohereLabs/cohere-transcribe-2.0-vllm": None},
             )
 
+    def test_a02_config_sha256_distinguishes_concurrency_mode_level_and_requests(self):
+        base = {
+            "backend": "cohere-2b-vllm-senko",
+            "concurrency": [1],
+            "concurrency_mode": "asr-only",
+            "requests_per_level": 32,
+        }
+        base_sha = compute_config_sha256(base)
+        self.assertNotEqual(base_sha, compute_config_sha256({**base, "concurrency": [4]}))
+        self.assertNotEqual(base_sha, compute_config_sha256({**base, "concurrency_mode": "end-to-end"}))
+        self.assertNotEqual(base_sha, compute_config_sha256({**base, "requests_per_level": 64}))
+        # Known vs unknown server revision kept distinct from alias/backend
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audio = Path(tmpdir) / "sample.wav"
+            audio.write_bytes(b"RIFFdemo")
+            known = collect_provenance(
+                repo_root=Path(__file__).resolve().parent.parent,
+                audio_path=audio,
+                effective_config=base,
+                model_revisions={"CohereLabs/cohere-transcribe-2.0-vllm": "b" * 40},
+            )
+            unknown = collect_provenance(
+                repo_root=Path(__file__).resolve().parent.parent,
+                audio_path=audio,
+                effective_config=base,
+                model_revisions={"CohereLabs/cohere-transcribe-2.0-vllm": None},
+            )
+            self.assertEqual(known["model_revisions"]["CohereLabs/cohere-transcribe-2.0-vllm"], "b" * 40)
+            self.assertIsNone(unknown["model_revisions"]["CohereLabs/cohere-transcribe-2.0-vllm"])
+
+    def test_r1_05_server_provenance_capture_uses_running_container_and_marks_unknown(self):
+        readme = (Path(__file__).resolve().parent.parent / "deploy" / "cuda" / "README.md").read_text(encoding="utf-8")
+        sec = readme.split("### Server-Side Provenance Capture (A-02)")[1].split("### Segmented Execution Runbook")[0]
+        block = sec.split("```bash\n")[1].split("\n```")[0]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            stub_bin = root / "bin"
+            stub_bin.mkdir()
+            docker_stub = stub_bin / "docker"
+            docker_stub.write_text(
+                """#!/usr/bin/env bash
+set -eu
+if [ "$1" = "inspect" ]; then
+  if [ "$2" != "my-custom-vllm" ]; then exit 99; fi
+  if echo "$4" | grep -q "Config.Image"; then
+    echo '{"config_image":"myrepo/vllm:custom","args":["--model","cohere"]}'
+  else
+    echo 'sha256:deadbeef1234'
+  fi
+elif [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  if [ "$3" != "sha256:deadbeef1234" ]; then exit 98; fi
+  echo '["myrepo/vllm@sha256:cafebabe5678"]'
+else
+  exit 97
+fi
+""",
+                encoding="utf-8",
+            )
+            docker_stub.chmod(0o755)
+            curl_stub = stub_bin / "curl"
+            curl_stub.write_text(
+                """#!/usr/bin/env bash
+set -eu
+if [ "$2" != "http://127.0.0.2:9001/v1/models" ]; then exit 96; fi
+echo '{"data":[{"id":"cohere"}]}'
+""",
+                encoding="utf-8",
+            )
+            curl_stub.chmod(0o755)
+
+            hf_home = root / "hf"
+            snap_dir = hf_home / "hub" / "models--CohereLabs--cohere-transcribe-2.0-vllm" / "snapshots"
+            (snap_dir / ("a" * 40)).mkdir(parents=True)
+            (snap_dir / ("b" * 40)).mkdir(parents=True)
+
+            # Scenario A: custom container + direct evidence -> captures exact running image digest & evidence.
+            res_a = root / "res_a"
+            env_a = {
+                **os.environ,
+                "PATH": f"{stub_bin}:{os.environ['PATH']}",
+                "VLLM_CONTAINER_NAME": "my-custom-vllm",
+                "VLLM_PROBE_HOST": "127.0.0.2",
+                "VLLM_PORT": "9001",
+                "HF_HOME": str(hf_home),
+                "RESULT_DIR": str(res_a),
+                "VLLM_WEIGHT_REVISION_EVIDENCE": "c" * 40,
+            }
+            subprocess.run(["bash", "-c", f"set -eu\n{block}"], env=env_a, check=True)
+            self.assertEqual((res_a / "vllm_container_image_id.txt").read_text().strip(), "sha256:deadbeef1234")
+            self.assertEqual(json.loads((res_a / "vllm_image_digests.json").read_text()), ["myrepo/vllm@sha256:cafebabe5678"])
+            self.assertEqual(json.loads((res_a / "vllm_models.json").read_text()), {"data": [{"id": "cohere"}]})
+            self.assertEqual((res_a / "vllm_weight_revision.txt").read_text().strip(), "c" * 40)
+
+            # Scenario B: multiple snapshots in cache with NO direct evidence -> must record "unknown".
+            res_b = root / "res_b"
+            env_b = {k: v for k, v in env_a.items() if k != "VLLM_WEIGHT_REVISION_EVIDENCE"}
+            env_b["RESULT_DIR"] = str(res_b)
+            subprocess.run(["bash", "-c", f"set -eu\n{block}"], env=env_b, check=True)
+            self.assertEqual((res_b / "vllm_weight_revision.txt").read_text().strip(), "unknown")
+            self.assertTrue((res_b / "vllm_cache_snapshots_clue.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

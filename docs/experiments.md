@@ -188,7 +188,7 @@ run_guard_case long_60m_2b_mb16   cohere-2b-cuda-senko   long_60m_synthetic 0 1 
 
 ## 2. ASR-Only vs. Serialized End-to-End Concurrency Baseline
 
-`run_concurrency_sweep()` distinguishes server ASR scaling from whole-pipeline scheduling:
+`run_concurrency_sweep()` distinguishes server ASR scaling from whole-pipeline scheduling (see [Server-Side Provenance Capture, Segmented Runbook & Cost Contract](../deploy/cuda/README.md#server-side-provenance-capture-a-02) for `P-006B` / `P-006C` reference procedures, which remain locked until user authorization):
 - **`asr-only`**: concurrent clients post WAV uploads directly to vLLM's OpenAI `/v1/audio/transcriptions` endpoint (`diarization_workers=0`, `diarization_serialized=False`).
 - **`end-to-end` (Single Diarization Worker Baseline)**: concurrent clients execute vLLM HTTP ASR in parallel, then acquire a shared `diar_lock` around Senko diarization (`diarization_workers=1`, `diarization_serialized=True`), separately reporting `queue_wait_seconds`, `asr_seconds`, `diarization_queue_seconds`, `diarization_seconds`, `alignment_seconds`, `service_seconds`, and `total_seconds`.
 

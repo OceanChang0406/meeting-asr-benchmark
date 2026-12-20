@@ -7,11 +7,13 @@ SERVED_NAME="${VLLM_SERVED_NAME:-cohere}"
 CONTAINER_NAME="${VLLM_CONTAINER_NAME:-cohere-asr-vllm}"
 PORT="${VLLM_PORT:-8000}"
 BIND_HOST="${VLLM_BIND_HOST:-127.0.0.1}"
+PROBE_HOST="${VLLM_PROBE_HOST:-127.0.0.1}"
 GPU_MEM_UTIL="${VLLM_GPU_MEM_UTIL:-0.85}"
 MAX_NUM_SEQS="${VLLM_MAX_NUM_SEQS:-256}"
 MAX_BATCHED_TOKENS="${VLLM_MAX_BATCHED_TOKENS:-16384}"
 HF_HOME="${HF_HOME:-/vault/hf_cache}"
 WAIT_TIMEOUT_SEC="${VLLM_WAIT_TIMEOUT_SEC:-300}"
+WAIT_POLL_INTERVAL_SEC="${VLLM_WAIT_POLL_INTERVAL_SEC:-3}"
 REQUIRE_CUDA="${REQUIRE_CUDA:-1}"
 ENV_CHECK_OUT="${VLLM_ENV_CHECK_OUT:-/tmp/vllm_env_check.json}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -54,10 +56,10 @@ docker run -d \
   --max-num-batched-tokens "${MAX_BATCHED_TOKENS}" \
   --gpu-memory-utilization "${GPU_MEM_UTIL}"
 
-echo "Waiting for http://127.0.0.1:${PORT}/health (timeout=${WAIT_TIMEOUT_SEC}s)..."
+echo "Waiting for http://${PROBE_HOST}:${PORT}/health (timeout=${WAIT_TIMEOUT_SEC}s)..."
 deadline=$((SECONDS + WAIT_TIMEOUT_SEC))
 check_models_json() {
-  python3 -c '
+  "${PYTHON_BIN}" -c '
 import json, sys
 try:
     payload = json.load(sys.stdin)
@@ -75,8 +77,8 @@ while true; do
     docker logs --tail 60 "${CONTAINER_NAME}" >&2 || true
     exit 1
   fi
-  if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1 \
-    && curl -sf "http://127.0.0.1:${PORT}/v1/models" | check_models_json; then
+  if curl -sf "http://${PROBE_HOST}:${PORT}/health" >/dev/null 2>&1 \
+    && curl -sf "http://${PROBE_HOST}:${PORT}/v1/models" | check_models_json; then
     break
   fi
   if (( SECONDS >= deadline )); then
@@ -84,7 +86,7 @@ while true; do
     docker logs --tail 60 "${CONTAINER_NAME}" >&2 || true
     exit 1
   fi
-  sleep 3
+  sleep "${WAIT_POLL_INTERVAL_SEC}"
 done
 
-echo "vLLM Cohere ASR server is READY at http://127.0.0.1:${PORT}"
+echo "vLLM Cohere ASR server is READY at http://${PROBE_HOST}:${PORT}"

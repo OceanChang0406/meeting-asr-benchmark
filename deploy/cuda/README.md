@@ -78,7 +78,7 @@ Live multi-run `25m`/`60m` latency variance, `vLLM` concurrency on RTX 3090, and
 ## 4. Quick Usage
 
 ### Shell Environment Variables (`start_vllm_cohere.sh` & `run_gputw_benchmark.sh`)
-* `start_vllm_cohere.sh`: `REQUIRE_CUDA` (defaults to `1`; runs `deploy/cuda/check_env.py --require-cuda` **before** creating `HF_HOME`, touching containers, or launching `docker run`), `VLLM_ENV_CHECK_OUT` (defaults to `/tmp/vllm_env_check.json`), `PYTHON_BIN`, `VLLM_IMAGE`, `VLLM_MODEL`, `VLLM_SERVED_NAME`, `VLLM_CONTAINER_NAME`, `VLLM_PORT`, `VLLM_BIND_HOST` (defaults to `127.0.0.1`), `VLLM_GPU_MEM_UTIL`, `VLLM_MAX_NUM_SEQS`, `VLLM_MAX_BATCHED_TOKENS`, `VLLM_WAIT_TIMEOUT_SEC`, `HF_HOME` (defaults to `/vault/hf_cache`).
+* `start_vllm_cohere.sh`: `REQUIRE_CUDA` (defaults to `1`; runs `deploy/cuda/check_env.py --require-cuda` **before** creating `HF_HOME`, touching containers, or launching `docker run`), `VLLM_ENV_CHECK_OUT` (defaults to `/tmp/vllm_env_check.json`), `PYTHON_BIN`, `VLLM_IMAGE`, `VLLM_MODEL`, `VLLM_SERVED_NAME`, `VLLM_CONTAINER_NAME`, `VLLM_PORT`, `VLLM_BIND_HOST` (defaults to `127.0.0.1`), `VLLM_GPU_MEM_UTIL`, `VLLM_MAX_NUM_SEQS`, `VLLM_MAX_BATCHED_TOKENS`, `VLLM_WAIT_TIMEOUT_SEC`, `VLLM_PROBE_HOST` (default `127.0.0.1`), `VLLM_WAIT_POLL_INTERVAL_SEC` (default `3` seconds), `HF_HOME` (defaults to `/vault/hf_cache`).
 * `run_gputw_benchmark.sh`: `HF_HOME` (defaults to `/vault/hf_cache`), `REQUIRE_CUDA` (defaults to `1`; enforces `--require-cuda` before workload execution — set `0` for CPU dry-run tests), `AUTO_SHUTDOWN` (`1` to trigger shutdown on exit), `DRY_RUN_SHUTDOWN` (`1` to flush `run_status.json` & skip shutdown for local tests), `PYTHON_BIN` (override Python interpreter).
 
 ### Verify GPU & Environment First
@@ -113,6 +113,9 @@ docker build -f deploy/cuda/Dockerfile \
 > Note: `.dockerignore` uses a default-deny (`*`) policy plus an explicit allowlist matching audited Git-tracked files (`.env.example`, `.bundle_version.json`, `data/public/aishell4/manifest.json`, and approved source/config/test files) so untracked or nested files anywhere in the repo are excluded from Docker build contexts. Add newly tracked public files to `.dockerignore` when updating Docker-included directories. Live `docker build` has not yet been executed locally without a running Docker daemon.
 
 ### Run Automated GPUTW Suite with Persistent `/vault` Cache & Safe Auto-Shutdown
+
+This standalone example runs a full sweep and requests shutdown on exit. For P-006B/C, use the segmented runbook below only after authorization.
+
 ```bash
 export HF_HOME=/vault/hf_cache
 # 1) Gate on GPU readiness before creating cache directories, removing containers, or pulling/starting vLLM
@@ -145,7 +148,7 @@ bash deploy/cuda/run_gputw_benchmark.sh /vault/asr_results/run_01 \
 * **Continuous GPU Telemetry (`GpuTelemetryMonitor`)**: Polls `nvidia-smi` every `0.5s` in a background daemon thread during measurement and each concurrency level, reporting `sample_count`, `gpu_util_avg_pct`, `gpu_util_p95_pct`, `gpu_util_max_pct`, `vram_used_avg_bytes`, and `vram_used_max_bytes`.
 * **Cost Formula**: `audio_hours_per_wall_hour = (audio_seconds * succeeded_requests) / wall_clock_seconds`; `cost_per_audio_hour = gpu_hourly_cost / audio_hours_per_wall_hour` (reported in `--currency`, e.g., `TWD/hr` on GPUTW).
 * **Provenance Tracking**: Records `provenance` (`git_commit`, `git_dirty`, `benchmark_timestamp_utc`, `audio_sha256`, `effective_config`, `config_sha256`, `model_revisions`, `runtime_versions`, `platform`, `device`) with automatic `.bundle_version.json` fallback when running inside exported bundles without `.git/`. CUDA Transformers reads `model.config._commit_hash` or falls back to local cache snapshot resolution (`local_files_only=True`, validated 40-char SHA; recording `null` when unavailable, e.g., remote vLLM servers), separate from the execution `backend` field.
-* **ASR and Senko device checks**: For the two `*-cuda-senko` backends the run ends with an error, before any inference and without a summary, when an ASR weight is not on CUDA (`device_map="auto"` may offload to CPU) or Senko does not run on CUDA, whatever device was requested or reported. Senko must report `cuda` or `cuda:<nonnegative integer>`. A mismatch reports the requested, loader-resolved and actual devices. The summary's `devices` block records what was found. This check does not cover individual feature extraction or clustering operations.
+* **ASR and Senko device checks**: For the two `*-cuda-senko` backends the run ends with an error, before any inference and without a summary, when an ASR weight is not on CUDA (`device_map="auto"` may offload to CPU) or Senko does not run on CUDA, whatever device was requested or reported. For `cohere-2b-vllm-senko`, when `--senko-device cuda` is requested, the run and `group_status()` verify only local Senko's actual device (`asr_parameter_devices` is not required because ASR runs on the remote vLLM server). Senko must report `cuda` or `cuda:<nonnegative integer>`. A mismatch reports the requested, loader-resolved and actual devices. The summary's `devices` block records what was found. This check does not cover individual feature extraction or clustering operations.
 * **Per-run results**: `warm_inference.per_run` lists every measured run's `processing_seconds`, `end_to_end_seconds` and `rtf` (processing seconds divided by the WAV's audio seconds). `--save-predictions` also writes each measured run next to the summary as `<summary stem>.run<N>.json`, in the shape `scripts/benchmark.py` writes, so `scripts/score.py` scores every run. `accuracy` in the summary covers the last measured run only (`accuracy.measured_run`). A failed run writes no summary and no predictions.
 * **Peak VRAM and its source**: `resources.peak_vram_source` says whether `peak_vram_bytes` is PyTorch's allocator peak since the reset before the measured runs (`torch_max_memory_allocated`; it excludes the CUDA context and non-PyTorch allocations), a single `nvidia-smi` snapshot, or the maximum of the `nvidia-smi` telemetry (`nvidia_smi_telemetry_max`, which for the vLLM backend is the only source that sees the server).
 * **Ground truth pairing**: A `--gt` file that names another audio file (`audio`) or another duration (`audio_seconds`) is refused before the models load.
@@ -154,7 +157,276 @@ bash deploy/cuda/run_gputw_benchmark.sh /vault/asr_results/run_01 \
 ```bash
 python scripts/export_deploy_bundle.py --out /tmp/asr_deploy_bundle.tar.gz
 ```
-* The bundle carries `ASR/.bundle_version.json` with the commit and a dirty flag, not a content hash. Two exports of the same tree are not byte-identical, so a run built on uncommitted changes is identified by the SHA-256 of the exact `.tar.gz` file. Step 1 of the notebook prints it and stops when it differs from the environment variable `ASR_BUNDLE_SHA256`.
+* The bundle carries `ASR/.bundle_version.json` with `git_commit`, `git_dirty`, `bundle_content_sha256`, `bundle_file_count`, and `exported_at_utc`. Step 1 of the notebook and `scripts/gpu_benchmark.py` recompute and verify `bundle_content_sha256` over the allowlisted files before running; a mismatch stops execution. Legacy bundles without `bundle_content_sha256` report `bundle_integrity = "unknown"`. Because the `.tar.gz` header embeds timestamps, compare `bundle_content_sha256` for content identity and set `ASR_BUNDLE_SHA256` in Step 1 to pin the exact uploaded archive.
+
+### Server-Side Provenance Capture (A-02)
+
+When benchmarking `cohere-2b-vllm-senko`, `scripts/gpu_benchmark.py` records client-side provenance (`git_commit`, `bundle_content_sha256`, `audio_sha256`, `effective_config`, `config_sha256`, `runtime_versions`, `concurrency`, `concurrency_mode`, `requests_per_level`) and sets `model_revisions["CohereLabs/cohere-transcribe-2.0-vllm"] = null` because an HTTP endpoint does not expose weight SHAs. Do **not** substitute an image tag, served model alias (`cohere`), or client package version for the server weight revision. Save these deployment records alongside the result directory using the actual running container and endpoint variables (`VLLM_CONTAINER_NAME`, `VLLM_PROBE_HOST`, `VLLM_PORT`, matching `deploy/cuda/start_vllm_cohere.sh`):
+
+```bash
+# Run on the GPU host ONLY after the vLLM container is intentionally started (do not execute offline)
+VLLM_CONTAINER_NAME="${VLLM_CONTAINER_NAME:-cohere-asr-vllm}"
+VLLM_PROBE_HOST="${VLLM_PROBE_HOST:-127.0.0.1}"
+VLLM_PORT="${VLLM_PORT:-8000}"
+mkdir -p "$RESULT_DIR"
+
+IMAGE_ID="$(docker inspect "$VLLM_CONTAINER_NAME" --format '{{.Image}}')"
+printf '%s\n' "$IMAGE_ID" > "$RESULT_DIR/vllm_container_image_id.txt"
+docker image inspect "$IMAGE_ID" --format '{{json .RepoDigests}}' > "$RESULT_DIR/vllm_image_digests.json"
+docker inspect "$VLLM_CONTAINER_NAME" --format '{"config_image":{{json .Config.Image}},"args":{{json .Args}}}' > "$RESULT_DIR/vllm_container_spec.json"
+curl -sf "http://${VLLM_PROBE_HOST}:${VLLM_PORT}/v1/models" > "$RESULT_DIR/vllm_models.json"
+
+# Cache snapshots/ listings are clues only, NOT proof of which weight revision was loaded.
+# Without direct load evidence (e.g., server load log or verified single-revision pin/mount), record "unknown".
+SNAP_DIR="${HF_HOME:-/vault/hf_cache}/hub/models--CohereLabs--cohere-transcribe-2.0-vllm/snapshots"
+ls -la "$SNAP_DIR" > "$RESULT_DIR/vllm_cache_snapshots_clue.txt" 2>&1 || true
+if [ -n "${VLLM_WEIGHT_REVISION_EVIDENCE:-}" ]; then
+  printf '%s\n' "$VLLM_WEIGHT_REVISION_EVIDENCE" > "$RESULT_DIR/vllm_weight_revision.txt"
+else
+  printf '%s\n' "unknown" > "$RESULT_DIR/vllm_weight_revision.txt"
+fi
+```
+
+Record `null` / `unknown` whenever a digest, image ID, or directly evidenced weight revision cannot be read. Never infer the loaded revision from a tag, alias, or multiple snapshots in `HF_HOME`.
+
+### Segmented Execution Runbook (`P-006B` & `P-006C` — LOCKED Until User Authorization)
+
+> **Status**: Both `P-006B` (Colab L4) and `P-006C` (GPUTW RTX 3090) are **LOCKED** pending explicit user authorization. Commands below are prepared reference procedures only; do not run them on offline CPU verification hosts.
+
+Set `OUT` to a writable results directory outside the checkout. Use the same directory when resuming and a fresh directory for a new experiment. The vLLM examples assume the default endpoint `http://127.0.0.1:8000` and served name `cohere`. For a custom server, pass matching `--vllm-url` and `--vllm-model` arguments in the vLLM calls.
+
+Existing scores must match the GT filename, prediction filename and backend, with finite numeric CER, cpCER and both DER values. Missing scores are computed on resume. Invalid scores stop the run without being overwritten.
+
+Use this shared guarded runner for **all** `P-006B` and `P-006C` invocations. It checks `group_status()` (including `expected_config_for_argv()`, `expected_audio_sha256`, verifiable `expected_git_commit` / `expected_bundle_content_sha256`, `expected_runs`, `require_predictions`, and concurrency mode/level checks) **before** creating or writing into `$dir`: `"complete"` skips without rerunning, `"broken"` stops with non-zero exit without overwriting any file, and only `"absent"` executes the benchmark:
+
+```bash
+# Reference only (P-006B / P-006C LOCKED — requires live GPU + user authorization)
+run_guarded_group() {
+  local dir="$1" backend="$2" audio_path="$3" runs_csv="$4" req_preds="$5" modes_csv="$6" levels_csv="$7"
+  shift 7
+  local status
+  status="$(python - "$dir" "$backend" "$audio_path" "$runs_csv" "$req_preds" "$modes_csv" "$levels_csv" -- "$@" <<'PY'
+import hashlib, sys
+from pathlib import Path
+from scripts.gpu_benchmark import expected_config_for_argv, group_status
+from src.eval.provenance import BUNDLE_VERSION_FILE, resolve_git_provenance, verify_bundle_integrity
+
+dir_path = Path(sys.argv[1])
+backend = sys.argv[2]
+audio_path = Path(sys.argv[3])
+expected_runs = tuple(int(x) for x in sys.argv[4].split(",") if x)
+require_predictions = sys.argv[5] == "1"
+modes = tuple(x for x in sys.argv[6].split(",") if x) or None
+levels = tuple(int(x) for x in sys.argv[7].split(",") if x) or None
+bench_argv = sys.argv[sys.argv.index("--") + 1 :]
+
+_, cfg_sha = expected_config_for_argv(bench_argv)
+audio_sha = hashlib.sha256(audio_path.read_bytes()).hexdigest()
+repo_root = Path.cwd()
+exp_commit, _ = resolve_git_provenance(repo_root)
+exp_bundle_sha = None
+if (repo_root / BUNDLE_VERSION_FILE).is_file():
+    bundle_check = verify_bundle_integrity(repo_root)
+    if bundle_check.get("status") == "mismatch":
+        print("broken: bundle_integrity mismatch", file=sys.stderr)
+        sys.exit(2)
+    exp_bundle_sha = bundle_check.get("expected_sha256")
+
+state, reasons = group_status(
+    dir_path,
+    backend=backend,
+    audio=audio_path.name,
+    expected_audio_sha256=audio_sha,
+    expected_config_sha256=cfg_sha,
+    expected_git_commit=exp_commit,
+    expected_bundle_content_sha256=exp_bundle_sha,
+    expected_runs=expected_runs,
+    require_predictions=require_predictions,
+    expected_concurrency_modes=modes,
+    expected_concurrency_levels=levels,
+)
+if state == "broken":
+    for r in reasons:
+        print(f"broken: {r}", file=sys.stderr)
+print(state)
+PY
+)" || return 1
+  case "$status" in
+    complete)
+      echo "SKIP complete: $dir"
+      return 0
+      ;;
+    broken)
+      echo "STOP broken (refusing to overwrite): $dir" >&2
+      return 1
+      ;;
+    absent)
+      mkdir -p "$dir"
+      python scripts/gpu_benchmark.py "$@"
+      ;;
+    *)
+      echo "STOP unexpected status '$status': $dir" >&2
+      return 1
+      ;;
+  esac
+}
+
+score_guarded_runs() {
+  local dir="$1" gt="$2" measure="$3"
+  local n pred score status
+  for n in $(seq 1 "$measure"); do
+    pred="$dir/summary.run${n}.json"
+    score="$dir/summary.run${n}.score.json"
+    status="$(python - "$gt" "$pred" "$score" <<'PY'
+import json, math, sys
+from pathlib import Path
+
+gt_path = Path(sys.argv[1])
+pred_path = Path(sys.argv[2])
+score_path = Path(sys.argv[3])
+
+if not pred_path.is_file():
+    print(f"broken: missing prediction {pred_path.name}", file=sys.stderr)
+    print("broken")
+    sys.exit(0)
+if not score_path.exists():
+    print("absent")
+    sys.exit(0)
+try:
+    prediction = json.loads(pred_path.read_text(encoding="utf-8"))
+    data = json.loads(score_path.read_text(encoding="utf-8"))
+except (OSError, ValueError) as exc:
+    print(f"broken: unreadable prediction or score for {pred_path.name} ({type(exc).__name__})", file=sys.stderr)
+    print("broken")
+    sys.exit(0)
+
+def valid_metric(row, section, key):
+    metrics = row.get(section)
+    value = metrics.get(key) if isinstance(metrics, dict) else None
+    return type(value) in (int, float) and math.isfinite(value)
+
+backend = prediction.get("backend") if isinstance(prediction, dict) else None
+rows = data.get("results") if isinstance(data, dict) else None
+if (
+    not isinstance(data, dict)
+    or data.get("gt") != gt_path.name
+    or not isinstance(rows, list)
+    or len(rows) != 1
+    or not isinstance(rows[0], dict)
+    or rows[0].get("file") != pred_path.name
+    or not isinstance(backend, str)
+    or not backend
+    or rows[0].get("backend") != backend
+    or not valid_metric(rows[0], "cer", "cer")
+    or not valid_metric(rows[0], "cpcer", "cpcer")
+    or not valid_metric(rows[0], "der_collar", "der")
+    or not valid_metric(rows[0], "der_strict", "der")
+):
+    print(f"broken: mismatched or incomplete score {score_path.name}", file=sys.stderr)
+    print("broken")
+    sys.exit(0)
+print("complete")
+PY
+)" || return 1
+    case "$status" in
+      complete)
+        echo "SKIP score complete: $score"
+        ;;
+      absent)
+        python scripts/score.py "$gt" "$pred" --out "$score" || return 1
+        ;;
+      broken)
+        echo "STOP broken score (refusing to overwrite): $score" >&2
+        return 1
+        ;;
+      *)
+        echo "STOP unexpected score status '$status': $score" >&2
+        return 1
+        ;;
+    esac
+  done
+}
+
+run_p006b_group() {
+  : "${OUT:?Set OUT to a writable result directory}"
+  local backend="$1" slice="$2" guard_flag="$3" batch="$4" warmup="$5" measure="$6"
+  local runs_csv
+  runs_csv="$(seq -s, 1 "$measure")"
+  local dir="$OUT/p006b_${backend#cohere-}_${slice}_g${guard_flag}_b${batch}"
+  local audio="data/public/aishell4/audio/${slice}.wav"
+  local gt="data/public/aishell4/gt/${slice}_gt.json"
+  local extra=()
+  if [ "$guard_flag" = "on" ]; then extra+=(--cohere-guard); else extra+=(--no-cohere-guard); fi
+  run_guarded_group "$dir" "$backend" "$audio" "$runs_csv" 1 "" "" \
+    --config configs/cuda_default.yaml --backend "$backend" \
+    --audio "$audio" --gt "$gt" --no-allow-online \
+    --senko-device cuda --max-chunks-per-batch "$batch" "${extra[@]}" \
+    --warmup-runs "$warmup" --measure-runs "$measure" --save-predictions \
+    --out "$dir/summary.json" || return 1
+  score_guarded_runs "$dir" "$gt" "$measure"
+}
+
+run_p006c_single() {
+  : "${OUT:?Set OUT to a writable result directory}"
+  local backend="$1" slice="$2"
+  local dir="$OUT/single_${backend}_${slice}"
+  local audio="data/public/aishell4/audio/${slice}.wav"
+  local gt="data/public/aishell4/gt/${slice}_gt.json"
+  run_guarded_group "$dir" "$backend" "$audio" "1" 1 "" "" \
+    --config configs/cuda_default.yaml --backend "$backend" \
+    --audio "$audio" --gt "$gt" --no-allow-online \
+    --senko-device cuda --no-cohere-guard \
+    --warmup-runs 1 --measure-runs 1 --save-predictions \
+    --out "$dir/summary.json" || return 1
+  score_guarded_runs "$dir" "$gt" 1
+}
+
+run_p006c_level() {
+  : "${OUT:?Set OUT to a writable result directory}"
+  local tag="$1" slice="$2" mode="$3" level="$4" reqs="$5" cost_twd_hr="$6"
+  local dir="$OUT/conc_${tag}_${slice}_${mode}_c${level}"
+  local audio="data/public/aishell4/audio/${slice}.wav"
+  local gt="data/public/aishell4/gt/${slice}_gt.json"
+  # Separate warmup from measured concurrency requests; use distinct tag (e.g. probe vs full)
+  run_guarded_group "$dir" "cohere-2b-vllm-senko" "$audio" "1" 0 "$mode" "$level" \
+    --config configs/cuda_default.yaml --backend cohere-2b-vllm-senko \
+    --audio "$audio" --gt "$gt" --no-allow-online \
+    --senko-device cuda --warmup-runs 1 --measure-runs 1 \
+    --concurrency "$level" --concurrency-mode "$mode" --requests-per-level "$reqs" \
+    --gpu-hourly-cost "$cost_twd_hr" --currency TWD \
+    --out "$dir/summary.json"
+}
+# Example (probe vs full in separate dirs):
+#   run_p006c_level probe smoke_45s asr-only 1 2 12.0
+#   run_p006c_level full  smoke_45s asr-only 1 32 12.0  (then 4 32, 8 32, 16 64; repeat for end-to-end)
+```
+
+#### `P-006B` · Colab L4 Regression Matrix (10 Groups, Suggested Caps: 15 min setup / 25 min run)
+
+Use `run_p006b_group` with the approved clean deploy bundle, verify `manifest.json` before each slice, and stop immediately on any version, WAV/GT, device, or scoring mismatch.
+
+| Slice | Groups (Guard / `max_chunks_per_batch`) | Warmup / Measured |
+|---|---|---|
+| `smoke_45s` | Nano OFF (`16`), 2B OFF (`16`) | `1 / 1` |
+| `overlap_3m` | 2B OFF (`16`), 2B ON (`16`), Nano ON (`16`) | `1 / 3` |
+| `short_4m` | 2B ON (`16`) | `1 / 3` |
+| `medium_25m` | 2B ON (`46`), 2B ON (`16`) | `1 / 3` |
+| `long_60m_synthetic` *(stress_test_only)* | 2B ON (`16`), Nano ON (`16`), alternating order | `0 / 1` (extend to `3` if quota permits) |
+
+#### `P-006C` · GPUTW RTX 3090 Single-Request & Per-Level Concurrency (Suggested Caps: 30 / 20 / 60 min; 150 min total)
+
+1. **Single-request comparison** (Guard OFF, `--senko-device cuda`, same card, in order `smoke_45s` → `short_4m` → `overlap_3m` → `medium_25m`): run `run_p006c_single` for `cohere-nano-cuda-senko`, `cohere-2b-cuda-senko`, and `cohere-2b-vllm-senko` (saves predictions and scores each run against GT with `scripts/score.py`).
+2. **Per-level `vLLM` concurrency** (only `cohere-2b-vllm-senko`; run a `probe` tag before `full` sweeps of `smoke_45s` and `short_4m`): run **one mode and one level per CLI invocation** via `run_p006c_level` (32/32/32/64 requests per mode = 320 requests/slice).
+
+* **Stop conditions**: stop escalating concurrency immediately on OOM, sustained request errors, empty/invalid outputs on non-silent audio, throughput saturation, or time cap. Preserve all logs/JSONs before shutdown and verify download checksums before deleting any instance.
+
+### Cost & Summary Table Contract (A-05)
+
+Report every run row with: hardware, backend, slice, mode, concurrency, sample count (`total_requests`, `succeeded`, `failed`), `success_rate`, `audio_hours_per_wall_hour`, `P50 / P95 / P99` latency, `peak_vram_bytes` (+ `peak_vram_source`), GPU utilization, `cost_per_audio_hour`, and `currency`.
+
+* **Accuracy** is taken from an independent GT-scored single-request run (`scripts/score.py`), never inferred from concurrent HTTP stress tests.
+* **Unit cost rule**: `audio_hours_per_wall_hour = (audio_seconds * succeeded) / wall_clock_seconds`; `cost_per_audio_hour = gpu_hourly_cost / audio_hours_per_wall_hour`. Failed requests are excluded from succeeded throughput; when `succeeded == 0` or `gpu_hourly_cost` is unset, `cost_per_audio_hour` is `null` (never `0`).
+* **Actual bill / CU**: separately report total billed rental cost or Colab CU including startup, download, and idle time; never label simulated/mock figures as hardware measurements.
 
 ### Run and resume the Colab L4 benchmark
 

@@ -177,7 +177,7 @@ Without chunk micro-batching, pushing all `111` chunks into Cohere's convolution
 
 | Target / Suite | Verified | Not Yet Executed |
 |---|---|---|
-| Full offline unit & mock suite (`206` tests) | **206/206 Pass** (repo root & `/tmp`) | — |
+| Full offline unit & mock suite (`217` tests) | **217/217 Pass** (repo root & `/tmp`) | — |
 | Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** + **L4 `overlap_3m`, `short_4m`, `medium_25m`, `long_60m_synthetic`** | — |
 | `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; the L4 rebuild reproduced the published manifest for all five slices | — |
 | CUDA Transformers (`cohere-*-cuda-senko`) on **NVIDIA L4** | **5 AISHELL-4 slices verified on live L4** (`18` unguarded runs across 3 short slices + `--cohere-guard` & `micro-batch 16` runs through `60m`) | Multi-run warm stats on `25m`/`60m`; GPUTW RTX 3090 / RTX 5090 hardware runs |

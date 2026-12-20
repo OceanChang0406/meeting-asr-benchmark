@@ -7,6 +7,7 @@ nvidia-smi telemetry sampler, and benchmarks both ASR-only and End-to-End concur
 from __future__ import annotations
 
 import argparse
+import array
 import gc
 import json
 import math
@@ -319,6 +320,7 @@ class PersistentBenchmarkRunner:
             self._asr_rev = None
             self._diarizer = diarizer
             self._diarizer_device_used = dev_used
+            self._senko_device_actual = getattr(diarizer, "device", None)
             self._asr_setup_seconds = 0.0
             self._diarizer_setup_seconds = t_diar
 
@@ -547,6 +549,20 @@ def parameter_dtypes(model: Any) -> list[str] | None:
         return None
 
 
+def find_senko_cuda_fallbacks(device_report: dict[str, Any]) -> list[str]:
+    """Reasons local Senko is not running on CUDA; empty means it stays on the GPU."""
+    problems: list[str] = []
+    requested = device_report.get("senko_device_requested")
+    used = device_report.get("senko_device_used")
+    actual = device_report.get("senko_device_actual")
+    # Where Senko really runs decides, whatever was requested or reported: a CUDA backend needs it on CUDA.
+    if actual is None:
+        problems.append("Senko device could not be read")
+    elif not re.fullmatch(r"cuda(?::[0-9]+)?", str(actual)):
+        problems.append(f"Senko runs on {actual!r} (requested {requested!r}, used {used!r}), not on CUDA")
+    return problems
+
+
 def find_cuda_device_fallbacks(device_report: dict[str, Any]) -> list[str]:
     """Reasons a CUDA backend is not running where its name claims; empty means it stays on the GPU."""
     problems: list[str] = []
@@ -557,14 +573,7 @@ def find_cuda_device_fallbacks(device_report: dict[str, Any]) -> list[str]:
         offloaded = sorted(d for d in devices if not str(d).startswith("cuda"))
         if offloaded:
             problems.append(f"ASR weights are offloaded to {offloaded}")
-    requested = device_report.get("senko_device_requested")
-    used = device_report.get("senko_device_used")
-    actual = device_report.get("senko_device_actual")
-    # Where Senko really runs decides, whatever was requested or reported: a CUDA backend needs it on CUDA.
-    if actual is None:
-        problems.append("Senko device could not be read")
-    elif not re.fullmatch(r"cuda(?::[0-9]+)?", str(actual)):
-        problems.append(f"Senko runs on {actual!r} (requested {requested!r}, used {used!r}), not on CUDA")
+    problems.extend(find_senko_cuda_fallbacks(device_report))
     return problems
 
 
@@ -734,6 +743,212 @@ def _extract_guard_total_seconds(result: dict[str, Any]) -> float | None:
     return fval
 
 
+def _is_silent_wav(audio_path: Path, threshold_rms: float = 1e-4) -> bool | None:
+    """Return True if a 16-bit PCM WAV is silent, False if it has signal, or None if unreadable."""
+    if not audio_path.is_file():
+        return None
+    try:
+        with wave.open(str(audio_path), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                return None
+            frames = wf.readframes(wf.getnframes())
+    except (OSError, wave.Error, EOFError):
+        return None
+    if not frames:
+        return True
+    samples = array.array("h")
+    samples.frombytes(frames)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        return True
+    mean_sq = sum((s / 32768.0) ** 2 for s in samples) / len(samples)
+    return math.sqrt(mean_sq) < threshold_rms
+
+
+_LATENCY_STAGE_KEYS: tuple[str, ...] = (
+    "queue_wait_seconds",
+    "asr_seconds",
+    "diarization_queue_seconds",
+    "diarization_seconds",
+    "alignment_seconds",
+    "service_seconds",
+    "total_seconds",
+)
+_LATENCY_STAT_KEYS: tuple[str, ...] = ("min", "mean", "p50", "p95", "p99", "max")
+_GPU_TELEMETRY_KEYS: tuple[str, ...] = (
+    "gpu_util_avg_pct",
+    "gpu_util_p95_pct",
+    "gpu_util_max_pct",
+    "vram_used_avg_bytes",
+    "vram_used_max_bytes",
+)
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
+
+
+def _concurrency_sweep_problems(
+    summary: dict[str, Any],
+    *,
+    expected_modes: tuple[str, ...] | None,
+    expected_levels: tuple[int, ...] | None,
+    effective_config: dict[str, Any] | None = None,
+) -> list[str]:
+    if not expected_modes and not expected_levels:
+        return []
+    sweep = summary.get("concurrency_sweep")
+    if not isinstance(sweep, dict):
+        return ["summary.json has no concurrency_sweep object"]
+    problems: list[str] = []
+    cfg_requests = (
+        effective_config.get("requests_per_level", 0)
+        if isinstance(effective_config, dict)
+        else None
+    )
+    cfg_hourly_cost = (
+        effective_config.get("gpu_hourly_cost")
+        if isinstance(effective_config, dict)
+        else None
+    )
+    modes_to_check = expected_modes or tuple(sweep.keys())
+    for mode in modes_to_check:
+        rows = sweep.get(mode)
+        if not isinstance(rows, list):
+            problems.append(f"summary.json concurrency_sweep is missing mode {mode!r}")
+            continue
+        by_level: dict[int, dict[str, Any]] = {}
+        seen_levels: set[int] = set()
+        duplicate_levels: set[int] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                problems.append(f"summary.json concurrency_sweep[{mode!r}] contains non-object row")
+                continue
+            lvl = row.get("concurrency")
+            if isinstance(lvl, bool) or not isinstance(lvl, int) or lvl <= 0:
+                problems.append(
+                    f"summary.json concurrency_sweep[{mode!r}] has invalid concurrency={lvl!r}"
+                )
+                continue
+            if lvl in seen_levels:
+                duplicate_levels.add(lvl)
+                continue
+            seen_levels.add(lvl)
+            by_level[lvl] = row
+        for lvl in sorted(duplicate_levels):
+            problems.append(
+                f"summary.json concurrency_sweep[{mode!r}] has duplicate rows for level {lvl}"
+            )
+        levels_to_check = expected_levels or tuple(by_level.keys())
+        for lvl in levels_to_check:
+            if lvl in duplicate_levels:
+                continue
+            row = by_level.get(lvl)
+            if row is None:
+                problems.append(f"summary.json concurrency_sweep[{mode!r}] is missing level {lvl}")
+                continue
+            prefix = f"summary.json concurrency_sweep[{mode!r}][level={lvl}]"
+            total = row.get("total_requests")
+            ok = row.get("succeeded")
+            failed = row.get("failed")
+            counts_valid = not (
+                isinstance(total, bool)
+                or isinstance(ok, bool)
+                or isinstance(failed, bool)
+                or not isinstance(total, int)
+                or not isinstance(ok, int)
+                or not isinstance(failed, int)
+                or total <= 0
+                or ok < 0
+                or failed < 0
+                or ok + failed != total
+            )
+            if not counts_valid:
+                problems.append(
+                    f"{prefix} has inconsistent request counts "
+                    f"(total={total!r}, succeeded={ok!r}, failed={failed!r})"
+                )
+                continue
+            if isinstance(cfg_requests, int) and not isinstance(cfg_requests, bool) and cfg_requests >= 0:
+                expected_total = resolve_requests_per_level(lvl, cfg_requests)
+                if total != expected_total:
+                    problems.append(
+                        f"{prefix} has total_requests={total}, expected {expected_total} "
+                        f"(requests_per_level={cfg_requests})"
+                    )
+            if ok == 0:
+                problems.append(
+                    f"{prefix} had zero succeeded requests (failed={failed}/{total})"
+                )
+                continue
+
+            wall_s = row.get("wall_clock_seconds")
+            if not _is_finite_number(wall_s) or float(wall_s) <= 0.0:
+                problems.append(f"{prefix} has invalid wall_clock_seconds={wall_s!r}")
+            thr = row.get("audio_hours_per_wall_hour")
+            if not _is_finite_number(thr) or float(thr) < 0.0:
+                problems.append(f"{prefix} has invalid audio_hours_per_wall_hour={thr!r}")
+            sr = row.get("success_rate")
+            if not _is_finite_number(sr) or not (0.0 <= float(sr) <= 1.0):
+                problems.append(f"{prefix} has invalid success_rate={sr!r}")
+            else:
+                expected_sr = round(ok / total, 4)
+                if abs(float(sr) - expected_sr) > 1e-6:
+                    problems.append(
+                        f"{prefix} has success_rate={sr!r}, expected {expected_sr!r} for {ok}/{total}"
+                    )
+
+            cost_val = row.get("cost_per_audio_hour")
+            if _is_finite_number(cfg_hourly_cost) and float(cfg_hourly_cost) > 0.0:
+                if not _is_finite_number(cost_val) or float(cost_val) <= 0.0:
+                    problems.append(
+                        f"{prefix} has invalid cost_per_audio_hour={cost_val!r} "
+                        f"(expected positive number for gpu_hourly_cost={cfg_hourly_cost!r})"
+                    )
+            elif isinstance(effective_config, dict) and cfg_hourly_cost is None:
+                if cost_val is not None:
+                    problems.append(
+                        f"{prefix} has cost_per_audio_hour={cost_val!r}, expected None"
+                    )
+
+            for stage_key in _LATENCY_STAGE_KEYS:
+                stats = row.get(stage_key)
+                if not isinstance(stats, dict):
+                    problems.append(f"{prefix} is missing timing object {stage_key!r}")
+                    continue
+                for stat_key in _LATENCY_STAT_KEYS:
+                    val = stats.get(stat_key)
+                    if not _is_finite_number(val) or float(val) < 0.0:
+                        problems.append(f"{prefix} has invalid {stage_key}.{stat_key}={val!r}")
+
+            tel = row.get("gpu_telemetry")
+            if not isinstance(tel, dict):
+                problems.append(f"{prefix} is missing gpu_telemetry object")
+            else:
+                sample_count = tel.get("sample_count")
+                if isinstance(sample_count, bool) or not isinstance(sample_count, int) or sample_count < 0:
+                    problems.append(f"{prefix} has invalid gpu_telemetry.sample_count={sample_count!r}")
+                else:
+                    for gkey in _GPU_TELEMETRY_KEYS:
+                        gval = tel.get(gkey)
+                        if sample_count == 0:
+                            if gval is not None:
+                                problems.append(
+                                    f"{prefix} has gpu_telemetry.{gkey}={gval!r} with sample_count=0"
+                                )
+                        else:
+                            if not _is_finite_number(gval) or float(gval) < 0.0:
+                                problems.append(
+                                    f"{prefix} has invalid gpu_telemetry.{gkey}={gval!r}"
+                                )
+    return problems
+
+
 def group_status(
     group_dir: Path,
     *,
@@ -743,12 +958,17 @@ def group_status(
     expected_config_sha256: str | None = None,
     expected_git_commit: str | None = None,
     expected_bundle_content_sha256: str | None = None,
+    expected_runs: tuple[int, ...] = MEASURED_RUNS,
+    require_predictions: bool = True,
+    expected_concurrency_modes: tuple[str, ...] | None = None,
+    expected_concurrency_levels: tuple[int, ...] | None = None,
 ) -> tuple[str, list[str]]:
     """Judge a result directory: "absent", "complete", or "broken" with the reasons.
 
     Complete means summary.json parses and names this backend and audio, passes CUDA device and
     provenance integrity checks (including audio/config SHA-256 and optional version pins), lists
-    measured runs 1, 2 and 3 exactly once, and every run's summary.run<N>.json exists, matches
+    the expected measured runs exactly once, optionally verifies concurrency_sweep modes/levels,
+    and (when require_predictions=True) every run's summary.run<N>.json exists, matches
     audio/backend/run, and carries scorable text, turns, and segments fields (silent audio allowed).
     """
     leftovers = sorted(path.name for path in group_dir.glob("summary*.json")) if group_dir.is_dir() else []
@@ -768,6 +988,15 @@ def group_status(
         if summary.get(key) != expected:
             problems.append(f"summary.json names {key} {summary.get(key)!r}, expected {expected!r}")
 
+    provenance = summary.get("provenance")
+    effective_cfg: dict[str, Any] | None = None
+    if not isinstance(provenance, dict):
+        problems.append("summary.json has no provenance object")
+    else:
+        raw_effective_cfg = provenance.get("effective_config")
+        if isinstance(raw_effective_cfg, dict):
+            effective_cfg = raw_effective_cfg
+
     if backend in CUDA_TRANSFORMERS_BACKENDS:
         devices = summary.get("devices")
         if not isinstance(devices, dict):
@@ -775,11 +1004,15 @@ def group_status(
         else:
             for dev_problem in find_cuda_device_fallbacks(devices):
                 problems.append(f"summary.json CUDA device check failed: {dev_problem}")
+    elif backend == "cohere-2b-vllm-senko" and isinstance(effective_cfg, dict) and effective_cfg.get("senko_device") == "cuda":
+        devices = summary.get("devices")
+        if not isinstance(devices, dict):
+            problems.append("summary.json has no devices object")
+        else:
+            for dev_problem in find_senko_cuda_fallbacks(devices):
+                problems.append(f"summary.json Senko CUDA device check failed: {dev_problem}")
 
-    provenance = summary.get("provenance")
-    if not isinstance(provenance, dict):
-        problems.append("summary.json has no provenance object")
-    else:
+    if isinstance(provenance, dict):
         audio_sha = provenance.get("audio_sha256")
         if not _is_valid_sha256(audio_sha):
             problems.append(f"summary.json has invalid provenance.audio_sha256={audio_sha!r}")
@@ -833,31 +1066,41 @@ def group_status(
     numbers = [run.get("run") for run in runs]
     if any(not isinstance(number, int) or isinstance(number, bool) for number in numbers):
         return "broken", [*problems, "measured runs are not numbered with integers"]
-    if sorted(numbers) != list(MEASURED_RUNS):
-        return "broken", [*problems, f"measured runs are {numbers}, expected {list(MEASURED_RUNS)}"]
+    if sorted(numbers) != sorted(expected_runs):
+        return "broken", [*problems, f"measured runs are {numbers}, expected {list(expected_runs)}"]
 
-    for run in runs:
-        name = f"summary.run{run['run']}.json"
-        if run.get("prediction_file") != name:
-            problems.append(f"run {run['run']} names prediction file {run.get('prediction_file')!r}, expected {name!r}")
-            continue
-        try:
-            prediction = json.loads((group_dir / name).read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            problems.append(f"{name} is missing")
-            continue
-        except (OSError, ValueError) as exc:
-            problems.append(f"{name} cannot be read ({type(exc).__name__})")
-            continue
-        if not isinstance(prediction, dict):
-            problems.append(f"{name} is not a JSON object")
-            continue
-        for key, expected in (("audio", audio), ("backend", backend), ("measured_run", run["run"])):
-            # JSON booleans and floats can compare equal to integer run IDs.
-            value = prediction.get(key)
-            if type(value) is not type(expected) or value != expected:
-                problems.append(f"{name} has {key}={value!r}, expected {expected!r}")
-        problems.extend(_prediction_structure_problems(name, prediction))
+    problems.extend(
+        _concurrency_sweep_problems(
+            summary,
+            expected_modes=expected_concurrency_modes,
+            expected_levels=expected_concurrency_levels,
+            effective_config=effective_cfg,
+        )
+    )
+
+    if require_predictions:
+        for run in runs:
+            name = f"summary.run{run['run']}.json"
+            if run.get("prediction_file") != name:
+                problems.append(f"run {run['run']} names prediction file {run.get('prediction_file')!r}, expected {name!r}")
+                continue
+            try:
+                prediction = json.loads((group_dir / name).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                problems.append(f"{name} is missing")
+                continue
+            except (OSError, ValueError) as exc:
+                problems.append(f"{name} cannot be read ({type(exc).__name__})")
+                continue
+            if not isinstance(prediction, dict):
+                problems.append(f"{name} is not a JSON object")
+                continue
+            for key, expected in (("audio", audio), ("backend", backend), ("measured_run", run["run"])):
+                # JSON booleans and floats can compare equal to integer run IDs.
+                value = prediction.get(key)
+                if type(value) is not type(expected) or value != expected:
+                    problems.append(f"{name} has {key}={value!r}, expected {expected!r}")
+            problems.extend(_prediction_structure_problems(name, prediction))
     return ("broken", problems) if problems else ("complete", [])
 
 
@@ -920,18 +1163,25 @@ def run_concurrency_sweep(
     gpu_hourly_cost: float | None = None,
     poll_interval: float = 0.5,
     gpu_query_fn: Callable[[], dict[str, float] | None] | None = None,
+    expect_speech: bool | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Run concurrency stress tests in 'asr-only' and/or 'end-to-end' modes.
 
     In 'end-to-end' mode, concurrent requests share a single serialized Senko diarization
     worker (protected by diar_lock) as a Single Worker Baseline and separately measure lock
     queue time (`diarization_queue_seconds`) vs actual diarization time (`diarization_seconds`).
+    Empty ASR output on non-silent audio or speech text without word timestamps is counted as
+    a failed request so it never inflates succeeded throughput; legitimate silent audio is allowed.
     """
     if "end-to-end" in modes and diarizer is None:
         raise RuntimeError("end-to-end concurrency mode requires a loaded diarizer")
     for level in concurrency_levels:
         if level <= 0:
             raise ValueError(f"Concurrency level must be positive, got {level}")
+
+    if expect_speech is None:
+        silent_wav = _is_silent_wav(audio)
+        expect_speech = (not silent_wav) if silent_wav is not None else None
 
     diar_lock = threading.Lock()
     results_by_mode: dict[str, list[dict[str, Any]]] = {}
@@ -966,7 +1216,19 @@ def run_concurrency_sweep(
                 diar_q_sec = 0.0
                 diar_sec = 0.0
                 align_sec = 0.0
-                missing_words = not bool(asr_out.get("words"))
+                text = str(asr_out.get("text", ""))
+                words = asr_out.get("words") or []
+                usable_words = [
+                    w
+                    for w in words
+                    if isinstance(w, dict) and isinstance(w.get("text"), str) and w["text"].strip()
+                ]
+                has_speech = _is_scorable_speech_text(text)
+                if has_speech and not usable_words:
+                    raise ValueError("ASR returned speech text without usable word timestamps")
+                if expect_speech is True and not has_speech and not usable_words:
+                    raise ValueError("ASR returned empty output for non-silent audio")
+                missing_words = not bool(usable_words)
                 missing_turns = False
                 if is_e2e:
                     if diarizer is None:
@@ -979,9 +1241,12 @@ def run_concurrency_sweep(
                             diarizer, audio, segments_mode=senko_segments
                         )
                         diar_sec = perf_counter() - t_diar_start
-                    missing_turns = not bool(diar_res.get("selected_turns"))
+                    turns = diar_res.get("selected_turns") or []
+                    if (has_speech or expect_speech is True) and not turns:
+                        raise ValueError("Diarization returned no speaker turns for non-silent audio")
+                    missing_turns = not bool(turns)
                     t_align_start = perf_counter()
-                    align_words_to_turns(asr_out["words"], diar_res["selected_turns"])
+                    align_words_to_turns(words, turns)
                     align_sec = perf_counter() - t_align_start
                 finished_at = perf_counter()
                 return {
@@ -1055,6 +1320,7 @@ def run_concurrency_sweep(
                     "total_requests": total_requests,
                     "succeeded": ok_count,
                     "failed": errors,
+                    "success_rate": round(ok_count / total_requests, 4) if total_requests else 0.0,
                     "error_samples": error_samples,
                     "wall_clock_seconds": round(wall_seconds, 4),
                     "queue_wait_seconds": summarize_latencies(queue_waits),
@@ -1145,9 +1411,10 @@ def build_effective_config(
 ) -> dict[str, Any]:
     """Build the canonical effective_config dictionary used for provenance and config_sha256."""
     rep_data = rep or {}
+    default_transcript_mode = "vllm" if args.backend == "cohere-2b-vllm-senko" else args.transcript_mode
     effective_config: dict[str, Any] = {
         "backend": args.backend,
-        "transcript_mode": rep_data.get("transcript_mode", args.transcript_mode),
+        "transcript_mode": rep_data.get("transcript_mode", default_transcript_mode),
         "senko_segments": args.senko_segments,
         "senko_mer_cos": rep_data.get("senko_mer_cos", args.senko_mer_cos),
         "senko_device": args.senko_device,
@@ -1291,6 +1558,15 @@ def main() -> None:
             if fallbacks:
                 raise RuntimeError(
                     f"{args.backend} is not running on the GPU: {'; '.join(fallbacks)} "
+                    f"(devices: {json.dumps(devices)})"
+                )
+        elif args.backend == "cohere-2b-vllm-senko" and args.senko_device == "cuda":
+            # ASR runs on the remote vLLM server; verify only local Senko actually runs on CUDA.
+            devices = runner.device_report()
+            fallbacks = find_senko_cuda_fallbacks(devices)
+            if fallbacks:
+                raise RuntimeError(
+                    f"{args.backend} Senko is not running on the GPU: {'; '.join(fallbacks)} "
                     f"(devices: {json.dumps(devices)})"
                 )
 
