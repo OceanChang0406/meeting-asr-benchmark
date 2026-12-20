@@ -23,7 +23,8 @@ This directory contains reproducible Docker, environment-check, Colab, and GPU s
 
 | Platform | GPU / VRAM | Compute Cap | Recommended Base Stack | Role & Verification Status |
 | --- | --- | :---: | --- | --- |
-| **Google Colab L4** | L4 24 GB | `sm_89` | CUDA 12.9, PyTorch `2.8.0+cu129` | Three unguarded slices, then separate guard and micro-batch tests through 60 min |
+| **Google Colab L4** | L4 24 GB | `sm_89` | CUDA 12.9, PyTorch `2.8.0+cu129` | P-003B and P-004 through 60 min |
+| **Google Colab L4** | L4 24 GB | `sm_89` | CUDA 12.8, PyTorch `2.8.0+cu128` | [P-006B regression](../../docs/benchmarks.md#p-006b-l4-regression), 10 groups |
 | **GPUTW RTX 3090** | RTX 3090 24 GB | `sm_86` | `nvidia/cuda:12.4.1-runtime-ubuntu22.04`, PyTorch >= 2.5 | Target *(unverified)*: automation & `vLLM` concurrency sweep |
 | **GPUTW RTX 5090** | RTX 5090 32 GB | `sm_120` | `nvidia/cuda:12.8.0-devel-ubuntu22.04`, CUDA >= 12.8, PyTorch >= 2.7, `TORCH_CUDA_ARCH_LIST=12.0` | Target *(unverified)*: native BF16 VibeVoice long-audio / FP8 |
 
@@ -71,7 +72,7 @@ The notebook installs with `pip` into the Colab runtime; it does not use `uv.loc
 
 **Measured P-003B environment.** The standard Step 2 install failed on `cuml-cu12`. The [six baseline groups](../../docs/experiments.md#p-003b-baseline) ran in a separate Python 3.12 environment with `senko[nvidia-windows]` on Linux and `pyannote-audio 3.4.0`. Both models used CUDA for ASR and Senko reported CUDA, with CPU paths for feature extraction and clustering. The notebook installation sequence above was not validated end to end by those measurements.
 
-Live multi-run `25m`/`60m` latency variance, `vLLM` concurrency on RTX 3090, and `sm_120` execution on RTX 5090 remain to be exercised.
+P-006B measured each 25-minute configuration three times. Live multi-run `60m` latency variance, `vLLM` concurrency on RTX 3090, and `sm_120` execution on RTX 5090 remain to be exercised.
 
 ---
 
@@ -189,9 +190,9 @@ fi
 
 Record `null` / `unknown` whenever a digest, image ID, or directly evidenced weight revision cannot be read. Never infer the loaded revision from a tag, alias, or multiple snapshots in `HF_HOME`.
 
-### Segmented Execution Runbook (`P-006B` & `P-006C` — LOCKED Until User Authorization)
+### Segmented Execution Runbook
 
-> **Status**: Both `P-006B` (Colab L4) and `P-006C` (GPUTW RTX 3090) are **LOCKED** pending explicit user authorization. Commands below are prepared reference procedures only; do not run them on offline CPU verification hosts.
+> **Status**: P-006B completed with [runtime deviations](../../docs/experiments.md#p-006b-runtime), including online access. The reference helper below still defaults to offline operation. P-006C (RTX 3090) remains **LOCKED**. Any further GPU execution requires explicit authorization.
 
 Set `OUT` to a writable results directory outside the checkout. Use the same directory when resuming and a fresh directory for a new experiment. The vLLM examples assume the default endpoint `http://127.0.0.1:8000` and served name `cohere`. For a custom server, pass matching `--vllm-url` and `--vllm-model` arguments in the vLLM calls.
 
@@ -200,7 +201,7 @@ Existing scores must match the GT filename, prediction filename and backend, wit
 Use this shared guarded runner for **all** `P-006B` and `P-006C` invocations. It checks `group_status()` (including `expected_config_for_argv()`, `expected_audio_sha256`, verifiable `expected_git_commit` / `expected_bundle_content_sha256`, `expected_runs`, `require_predictions`, and concurrency mode/level checks) **before** creating or writing into `$dir`: `"complete"` skips without rerunning, `"broken"` stops with non-zero exit without overwriting any file, and only `"absent"` executes the benchmark:
 
 ```bash
-# Reference only (P-006B / P-006C LOCKED — requires live GPU + user authorization)
+# Reference only. Further runs require authorization. P-006C remains locked.
 run_guarded_group() {
   local dir="$1" backend="$2" audio_path="$3" runs_csv="$4" req_preds="$5" modes_csv="$6" levels_csv="$7"
   shift 7

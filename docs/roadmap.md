@@ -9,7 +9,7 @@
 | **M3** | Modular `src/` backends & pipelines, YAML configs, Linux dependency separation, `AISHELL-4` suite & `smoke_45s` M4 baseline | **Completed (Offline + `smoke_45s` M4)** |
 | **M4 (Current)** | CUDA Transformers / vLLM clients, chunk micro-batching (`16`), Docker / Colab L4 / GPUTW scripts, persistent warm harness, concurrency telemetry, provenance & bundle hygiene, 217 tests | **Colab L4 5-Slice Verified; RTX 3090 `vLLM` Pending** |
 | **Apple M4 evaluation** | [15 AISHELL-4 runs](benchmarks.md) across five slices, including a separate synthetic stress test | Measured |
-| **NVIDIA L4 evaluation** | [5 AISHELL-4 slices](benchmarks.md#nvidia-l4-cuda-benchmarks) (`smoke_45s`, `short_4m`, `overlap_3m`, `medium_25m`, `long_60m_synthetic`), unguarded baseline + `--cohere-guard` + `micro-batch 16` | Measured |
+| **NVIDIA L4 evaluation** | [5 AISHELL-4 slices](benchmarks.md#nvidia-l4-cuda-benchmarks) (`smoke_45s`, `short_4m`, `overlap_3m`, `medium_25m`, `long_60m_synthetic`), unguarded baseline + `--cohere-guard` + `micro-batch 16` | Measured, including [P-006B](benchmarks.md#p-006b-l4-regression) with online access allowed |
 | **Cohere repetition guard** | Opt-in re-run of MLX & CUDA Cohere chunks stuck in repetition, plus edit-path error attribution diagnostics ([M4](benchmarks.md#repetition-guard-opt-in), [L4](benchmarks.md#cuda-repetition-guard-opt-in)) | Experimental, measured on M4 & L4 |
 | **Next Hardware Runs** | GPUTW `RTX 3090` `vLLM` `1/4/8/16` concurrency sweep; live `docker build` | **Awaiting GPU / Docker Host** |
 | **P2 (Planned)** | Native `VibeVoice-ASR` CUDA (`BF16` / selective `NF4`), `Hybrid` CUDA pipeline, multi-worker diarization scaling if telemetry shows `diar_lock` bottleneck | Planned after Fast Mode GPU baselines |

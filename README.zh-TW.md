@@ -161,7 +161,9 @@ Apple M4（32 GB），Cohere 6-bit + Senko。每組執行一次，處理時間�
 
 4 分鐘片段中，Nano 較快，2B 的 CER 低 5.06 個百分點。3 分鐘多人重疊片段中，2B 和 Nano 分別連續重複雙字片語 42 和 59 次。詳見[跨平台對照與限制](./docs/benchmarks.md#p-003b-comparison-with-m4)。
 
-**後續 L4 實驗**　在另一批啟用 `--cohere-guard` 的測試中，重疊片段的 2B CER 從 32.28% 降至 26.35%，插入錯誤從 100 次降至 37 次。Nano 保留原文，CER 維持 37.94%。另以每批 16 個音訊分塊執行 2B，25 分鐘片段的 Torch 峰值顯存降低 35.8%，60 分鐘合成壓測耗時 73.18 秒。
+**P-004 L4 實驗**　在另一批啟用 `--cohere-guard` 的測試中，重疊片段的 2B CER 從 32.28% 降至 26.35%，插入錯誤從 100 次降至 37 次。Nano 保留原文，CER 維持 37.94%。另以每批 16 個音訊分塊執行 2B，25 分鐘片段的 Torch 峰值顯存降低 35.8%，60 分鐘合成壓測耗時 73.18 秒。
+
+**[P-006B L4 複測](./docs/benchmarks.md#p-006b-l4-regression)** 共 10 組、22 次正式測量，[允許連網，CUDA 環境也與前次不同](./docs/experiments.md#p-006b-runtime)。同一段 3 分鐘重疊語音中，2B 開啟防護後，CER 再次從 32.28% 降至 26.35%，但平均處理時間從 7.05 秒增至 10.50 秒，DER（±0.25 秒）也從 21.12% 升至 21.73%。在 25 分鐘會議中，每批分塊上限從 46 降到 16，Torch 峰值顯存從 9.043 降至 5.805 GiB，平均處理時間從 16.97 秒增至 22.96 秒。
 
 [完整 15 組 M4 結果、NVIDIA L4 實測數據與限制](./docs/benchmarks.md) 包含 pyannote、VibeVoice、Hybrid，以及分別在兩個平台量測的 [M4](./docs/benchmarks.md#repetition-guard-opt-in) 與 [CUDA L4](./docs/benchmarks.md#cuda-repetition-guard-opt-in) 選用重複生成防護。[重現步驟](./docs/experiments.md) 可在本機產生預測與評分。公開報告只列彙總數據。
 

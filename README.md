@@ -161,7 +161,9 @@ Both models used Senko. Each row shows mean processing time after one warmup per
 
 On the four-minute clip, Nano was faster and 2B had a 5.06 percentage point advantage in CER. On the high-overlap clip, 2B and Nano repeated two-character phrases 42 and 59 times respectively. See the [M4 comparison and limitations](./docs/benchmarks.md#p-003b-comparison-with-m4).
 
-**Later L4 experiments** with `--cohere-guard` on the high-overlap clip recorded a drop in 2B CER from 32.28% to 26.35% and in insertions from 100 to 37. Nano kept the original text and its CER stayed at 37.94%. Processing 16 chunks per batch reduced 2B peak Torch memory by 35.8% on the 25-minute meeting and completed the 60-minute synthetic stress test in 73.18 s.
+**P-004 L4 experiments** with `--cohere-guard` on the high-overlap clip recorded a drop in 2B CER from 32.28% to 26.35% and in insertions from 100 to 37. Nano kept the original text and its CER stayed at 37.94%. Processing 16 chunks per batch reduced 2B peak Torch memory by 35.8% on the 25-minute meeting and completed the 60-minute synthetic stress test in 73.18 s.
+
+**[P-006B L4 regression](./docs/benchmarks.md#p-006b-l4-regression)** covered 10 groups and 22 measurements with [online access allowed and a different CUDA environment](./docs/experiments.md#p-006b-runtime). On the same three-minute overlap clip, the 2B guard again reduced CER from 32.28% to 26.35%, but mean processing time rose from 7.05 to 10.50 s and DER (±0.25 s) from 21.12% to 21.73%. On the 25-minute meeting, reducing the batch cap from 46 to 16 cut peak Torch memory from 9.043 to 5.805 GiB and increased mean processing time from 16.97 to 22.96 s.
 
 [All 15 M4 runs, full NVIDIA L4 tables, and limitations](./docs/benchmarks.md) cover pyannote, VibeVoice, Hybrid, and both [M4](./docs/benchmarks.md#repetition-guard-opt-in) and [CUDA L4](./docs/benchmarks.md#cuda-repetition-guard-opt-in) repetition guards. [Reproduce the runs](./docs/experiments.md) locally. The report publishes aggregate metrics only.
 

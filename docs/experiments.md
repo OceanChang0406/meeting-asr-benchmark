@@ -76,7 +76,7 @@ Timing: `processing_seconds` is the sum of ASR, diarization and alignment second
 
 The [Colab L4 runs](benchmarks.md#nvidia-l4-cuda-benchmarks) use [CUDA defaults](../configs/cuda_default.yaml), `--senko-device cuda`, and the [AISHELL-4 manifest](../data/public/aishell4/manifest.json).
 
-| Component | Recorded L4 configuration |
+| Component | Earlier L4 configuration (P-003B and P-004) |
 |---|---|
 | GPU / Driver / CUDA | `NVIDIA L4` (`sm_89`, `22.03 GiB`), driver `580.82.07`, CUDA `12.9` |
 | Python / PyTorch | Python `3.12.3`, `torch 2.8.0+cu129` (requested `bfloat16`), `accelerate 1.16.0` |
@@ -178,6 +178,26 @@ run_guard_case long_60m_2b_mb16   cohere-2b-cuda-senko   long_60m_synthetic 0 1 
 ```
 
 `warm_inference.cohere_guard_seconds` summarizes `cohere_guard.seconds.guard_total` across measured runs only (excluding warmup) and is already included in `asr_seconds` / `processing_seconds`. `cohere_guard.representative_run` marks which run populated the detailed window records; `max_chunks_per_batch` and `cuda_dtype` are recorded in `provenance.effective_config`, and readable ASR weight dtypes appear under `provenance.observed_model_dtypes`.
+
+### P-006B runtime
+
+The [10-group regression](benchmarks.md#p-006b-l4-regression) used the unchanged `4a8fa33` bundle (content SHA-256 `6533bac6bb3cc5dd6e795f8133c13232d1e64deb785a9feffb7a1879902b1e55`). Use the P-006B matrix in the [segmented runbook](../deploy/cuda/README.md#segmented-execution-runbook) for the flags and repetition counts. Both synthetic groups used 0 warmups and 1 measurement.
+
+| Component | Observed environment and limitations |
+|---|---|
+| Compute | Colab L4, `sm_89`, 22.03 GiB, driver `580.82.07`. Python `3.13.18`, PyTorch `2.8.0+cu128` (CUDA 12.8), torchvision `0.23.0+cu128`, torchaudio `2.8.0+cu128`, NumPy `2.4.6`, Accelerate `1.16.0`. Logs point to the system Python. Virtual environment isolation was unverified. |
+| ASR | Same Transformers commit and Cohere Nano and 2B revisions as in the earlier table. ASR parameters on `cuda:0` included both `bfloat16` and `float32` with `bfloat16` requested. |
+| Diarization | Same Senko commit, pyannote.audio `3.4.0`. Installing `senko[nvidia]` failed on `cuml-cu12`. Base Senko was installed instead. The package list included `cuml-cu13` and `libcuml-cu13` `26.6.0`. Whether Senko used cuML is unknown. Senko reported CUDA, which does not verify every stage ran on GPU. |
+| Dependencies | The installer reported a conflict between `datasets 5.0.1` and `huggingface-hub 2.8.0`. TorchCodec `0.17.0+cu130` failed to load with an undefined symbol and was disabled. |
+
+**Network and data.** Offline troubleshooting involved Transformers revisions `cf82933a` and `142d60f1`. Only the latter was used for the measured groups. Logs showed an `alignment_tokenizer` subfolder lookup falling back to the repository root, an `IndexError` and a cache lookup failure (`LocalEntryNotFoundError`). The logs do not establish a single root cause. For all ten groups an external shell wrapper used `run_guarded_group` and `score_guarded_runs` with the following changes to the reference procedure:
+
+- Replace `--no-allow-online` with `--allow-online` in the P-006B invocation. Set `HF_HUB_OFFLINE=0`, `DISABLE_KERNEL_MAPPING=1` and `USE_HUB_KERNELS=NO`. The default offline procedure remains unverified end to end on L4.
+- After upload timeouts on the 25-minute and synthetic 60-minute WAVs, the team rebuilt the slices from public AISHELL-4 with `scripts/prepare_aishell4.py --allow-online` and a separate manifest. All five WAV and reference pairs matched the published checksums.
+
+Before and after the run, model refs, snapshot listings and weight checksums matched. These checks do not establish that no downloads occurred or that all tokenizer files were identical.
+
+**Elapsed time and cost.** Streaming command output and stage snapshots replaced continuous monitoring. The recorded interval was 71 min 56 s, 31 min 56 s beyond the suggested 15 + 25 min budget. No extension was documented. The account balance decreased by 3.31 compute units over that interval, without job-level billing attribution. Each synthetic summary preceded its score file by about 5 min 40 s. These gaps are outside the processing times in the table.
 
 ## 1. Separating Cold Model Load from Warm Inference
 

@@ -2,7 +2,7 @@
 
 [English](../README.md) · [繁體中文](../README.zh-TW.md) · [Run the experiment](experiments.md) · [Slice manifest](../data/public/aishell4/manifest.json)
 
-On the 25-minute meeting on M4, 2B made 297 fewer character edits than Nano, at a cost of 27.30 additional seconds. Among the unguarded M4 runs on the high-overlap clip, Nano had the lowest CER and VibeVoice had the lowest speaker-attributed error (cpCER). Both M4 Cohere + Senko models returned fewer speakers than the reference on that clip. On NVIDIA L4 (CUDA `bfloat16`), opt-in `--cohere-guard` cut 2B `overlap_3m` CER from `32.28%` to `26.35%`, and chunk micro-batching (`max_chunks_per_batch=16`) lowered 25-minute 2B peak Torch VRAM by `35.8%` (`9.043` to `5.805 GiB`) and unlocked 60-minute inference at `49.2×` real time (`73.18 s`).
+On the 25-minute meeting on M4, 2B made 297 fewer character edits than Nano, at a cost of 27.30 additional seconds. Among the unguarded M4 runs on the high-overlap clip, Nano had the lowest CER and VibeVoice had the lowest speaker-attributed error (cpCER). Both M4 Cohere + Senko models returned fewer speakers than the reference on that clip. In P-004 on NVIDIA L4 (CUDA `bfloat16`), opt-in `--cohere-guard` cut 2B `overlap_3m` CER from `32.28%` to `26.35%`, and chunk micro-batching (`max_chunks_per_batch=16`) lowered 25-minute 2B peak Torch VRAM by `35.8%` (`9.043` to `5.805 GiB`) and unlocked 60-minute inference at `49.2×` real time (`73.18 s`). The [P-006B regression](#p-006b-l4-regression) reproduced the CER and peak memory changes in a different runtime. Its single 2B synthetic run took 69.94 s.
 
 ## Reading the results
 
@@ -97,7 +97,7 @@ With `--cohere-guard`, each of these chunks was re-run as two halves and replace
 
 ## NVIDIA L4 CUDA benchmarks
 
-Executed on Google Colab **NVIDIA L4** (`sm_89`, `22.03 GiB` VRAM, driver `580.82.07`, CUDA `12.9`) running Python `3.12.3`, PyTorch `2.8.0+cu129` (requested `bfloat16`), `transformers 5.28.0.dev0`, and `senko 0.1.0` (`device="cuda"`, `mer_cos=0.81`). Weights resolved from Hugging Face cache snapshots: `CohereLabs/cohere-transcribe-2.0` (`e7a14c47621a0b2f905fe22e42f601ac0e218201`) and `CohereLabs/cohere-transcribe-2.0-nano` (`d99838e261282b5198596c33d7a106ca66230ff0`). Note that `senko` on CUDA differs in version (`0.1.0` vs `0.2.2` CoreML on M4) and segmentation can vary across separate invocations.
+The earlier P-003B and P-004 runs used Google Colab **NVIDIA L4** (`sm_89`, `22.03 GiB` VRAM, driver `580.82.07`, CUDA `12.9`) running Python `3.12.3`, PyTorch `2.8.0+cu129` (requested `bfloat16`), `transformers 5.28.0.dev0`, and `senko 0.1.0` (`device="cuda"`, `mer_cos=0.81`). Weights resolved from Hugging Face cache snapshots: `CohereLabs/cohere-transcribe-2.0` (`e7a14c47621a0b2f905fe22e42f601ac0e218201`) and `CohereLabs/cohere-transcribe-2.0-nano` (`d99838e261282b5198596c33d7a106ca66230ff0`). Note that `senko` on CUDA differs in version (`0.1.0` vs `0.2.2` CoreML on M4) and segmentation can vary across separate invocations.
 
 ### Unguarded L4 fast-mode baseline (`smoke_45s`, `short_4m`, `overlap_3m`)
 
@@ -173,6 +173,51 @@ Diagnostics only (`stress_test_only`); do not pool with natural meeting accuracy
 
 Without chunk micro-batching, pushing all `111` chunks into Cohere's convolutional subsampler at once exceeded 32-bit cuDNN index math (`Expected canUse32BitIndexMath...`) on both models. With `max_chunks_per_batch=16`, 2B finished 60 minutes in `73.18 s` (`49.2×` real time) at flat `5.806 GiB` Torch VRAM while catching and fixing a 407-char repetition loop in chunk 98.
 
+## P-006B L4 regression
+
+The [clean CUDA build](https://github.com/OceanChang0406/meeting-asr-benchmark/commit/4a8fa339ef08b16c49ae233b21ed703930dfa94e) completed **10/10 groups** on five AISHELL-4 slices. All 22 measured predictions matched independent local rescoring. Eight warmups are excluded. These are repeated measurements of the same audio, not independent meetings. The [runtime and network settings](experiments.md#p-006b-runtime) differ from the earlier runs and the offline recipe.
+
+### Recognition and speaker attribution
+
+Both models use Transformers and Senko. Batch is the maximum chunks per ASR call. Speakers are reference/output counts. Scores and insertion counts were constant within each group and are shown per measurement. The last column sums triggered/adopted/reverted chunks across measured runs. The synthetic hour is a stress test only.
+
+| Slice | Model | Guard/batch | Speakers | CER | Insertions | cpCER | DER ±0.25 s | DER 0 s | Guard totals |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| smoke_45s | Nano | OFF/16 | 7/1 | 45.16% | 3 | 54.84% | 5.56% | 18.46% | — |
+| smoke_45s | 2B | OFF/16 | 7/1 | 29.03% | 3 | 48.39% | 5.56% | 18.67% | — |
+| overlap_3m | 2B | OFF/16 | 5/3 | 32.28% | 100 | 38.50% | 21.12% | 29.52% | — |
+| overlap_3m | 2B | ON/16 | 5/3 | 26.35% | 37 | 32.00% | 21.73% | 29.90% | 3/3/0 |
+| overlap_3m | Nano | ON/16 | 5/3 | 37.94% | 29 | 43.41% | 20.74% | 28.94% | 3/0/3 |
+| short_4m | 2B | ON/16 | 7/2 | 14.78% | 14 | 24.29% | 7.45% | 13.27% | 0/0/0 |
+| medium_25m | 2B | ON/46 | 7/6 | 20.60% | 209 | 28.19% | 8.54% | 14.78% | 0/0/0 |
+| medium_25m | 2B | ON/16 | 7/6 | 20.62% | 209 | 28.18% | 8.54% | 14.78% | 0/0/0 |
+| long_60m_synthetic | Nano | ON/16 | 12/10 | 22.64% | 425 | 41.22% | 16.82% | 23.38% | 1/1/0 |
+| long_60m_synthetic | 2B | ON/16 | 12/10 | 18.26% | 451 | 37.76% | 16.81% | 23.34% | 1/1/0 |
+
+### Processing time and memory
+
+W/M counts warmups and measurements. Load is `model_load_seconds` once per group. Processing shows mean seconds [min-max] excluding model load and external scoring. RTF is processing time divided by audio duration. ASR, Senko and guard times are means in seconds. Guard work is already included in processing. Peaks are PyTorch allocated memory and sampled device usage from `nvidia-smi`, in GiB.
+
+| Slice | Model | Guard/batch | W/M | Load s | Processing s | RTF | ASR/Senko s | Guard s | Torch/device GiB |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| smoke_45s | Nano | OFF/16 | 1/1 | 12.85 | 1.61 | 0.0357 | 1.37/0.23 | — | 1.238/1.504 |
+| smoke_45s | 2B | OFF/16 | 1/1 | 14.44 | 3.13 | 0.0695 | 2.93/0.20 | — | 4.402/4.688 |
+| overlap_3m | 2B | OFF/16 | 1/3 | 14.19 | 7.05 [6.87-7.34] | 0.0392 | 6.21/0.83 | — | 4.695/5.098 |
+| overlap_3m | 2B | ON/16 | 1/3 | 14.30 | 10.50 [10.26-10.97] | 0.0583 | 9.56/0.92 | 3.44 | 4.695/5.098 |
+| overlap_3m | Nano | ON/16 | 1/3 | 12.96 | 10.01 [9.79-10.34] | 0.0556 | 9.14/0.85 | 3.66 | 1.529/1.930 |
+| short_4m | 2B | ON/16 | 1/3 | 14.22 | 5.35 [5.11-5.70] | 0.0223 | 4.31/1.04 | 0.02 | 4.944/5.771 |
+| medium_25m | 2B | ON/46 | 1/3 | 14.21 | 16.97 [16.76-17.26] | 0.0113 | 10.42/6.46 | 0.12 | 9.043/11.861 |
+| medium_25m | 2B | ON/16 | 1/3 | 14.22 | 22.96 [22.94-22.99] | 0.0153 | 16.57/6.31 | 0.12 | 5.805/7.084 |
+| long_60m_synthetic | Nano | ON/16 | 0/1 | 13.01 | 45.47 | 0.0126 | 26.78/18.16 | 2.19 | 2.642/3.771 |
+| long_60m_synthetic | 2B | ON/16 | 0/1 | 14.29 | 69.94 | 0.0194 | 50.89/18.44 | 3.91 | 5.806/6.102 |
+
+### What changed on these slices
+
+- **3 min, high overlap.** With the guard, 2B cut CER by 5.93 percentage points and insertions from 100 to 37. It took 3.45 s longer on average and DER with a 0.25 s collar rose by 0.61 points. Nano reverted all three retries. There was no matching Nano OFF group in this round.
+- **4 min.** Compared with the earlier guarded 2B run, CER stayed at 14.78%, but output speakers fell from three to two, cpCER rose from 17.21% to 24.29% and collared DER from 2.91% to 7.45%. No retry fired. The comparison does not isolate the cause.
+- **25 min.** Reducing the 2B batch cap from 46 to 16 saved 35.8% of peak Torch memory at the cost of about 35% longer processing. CER differed by 0.02 percentage points. Neither setting triggered a retry.
+- **60 min, synthetic.** Senko took 18.16 s for Nano and 18.44 s for 2B. The earlier large timing gap did not recur. With one measurement each and no warmup, its cause and run-to-run variance remain unknown.
+
 ## Verification Status Across Targets
 
 | Target / Suite | Verified | Not Yet Executed |
@@ -180,7 +225,7 @@ Without chunk micro-batching, pushing all `111` chunks into Cohere's convolution
 | Full offline unit & mock suite (`217` tests) | **217/217 Pass** (repo root & `/tmp`) | — |
 | Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** + **L4 `overlap_3m`, `short_4m`, `medium_25m`, `long_60m_synthetic`** | — |
 | `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; the L4 rebuild reproduced the published manifest for all five slices | — |
-| CUDA Transformers (`cohere-*-cuda-senko`) on **NVIDIA L4** | **5 AISHELL-4 slices verified on live L4** (`18` unguarded runs across 3 short slices + `--cohere-guard` & `micro-batch 16` runs through `60m`) | Multi-run warm stats on `25m`/`60m`; GPUTW RTX 3090 / RTX 5090 hardware runs |
+| CUDA Transformers (`cohere-*-cuda-senko`) on **NVIDIA L4** | **5 AISHELL-4 slices verified on live L4** (`18` unguarded runs across 3 short slices + `--cohere-guard` & `micro-batch 16` runs through `60m`) plus [10 P-006B groups](#p-006b-l4-regression) | Multi-run warm stats on `60m`; GPUTW RTX 3090 / RTX 5090 hardware runs |
 | `vLLM` HTTP (`cohere-2b-vllm-senko`) & concurrency harness | Mock & shell-syntax verified (`gpu_benchmark.py` concurrency & `start_vllm_cohere.sh`) | Live `vLLM` server & GPU concurrency sweep |
 | `deploy/cuda/Dockerfile` isolation & bundle contexts | **Context COPY, `.dockerignore` & tar audit verified** | Live `docker build` (requires Docker daemon) |
 | `.github/workflows/ci.yml` | [View CI runs and results](https://github.com/OceanChang0406/meeting-asr-benchmark/actions/workflows/ci.yml) | — |
