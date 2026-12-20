@@ -76,7 +76,7 @@ ASR/
 │   ├── prepare_aishell4.py         # Reproducible AISHELL-4 downloader & slicer
 │   ├── build_gt_reviewer.py        # Standalone HTML audio review & Ground Truth exporter
 │   └── score.py                    # CER / cpCER / interval-intersection DER scorer
-└── tests/                          # 194 offline unit & mock tests across 9 modules
+└── tests/                          # 206 offline unit & mock tests across 9 modules
 ```
 
 ---
@@ -98,7 +98,7 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-Expected: **194 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
+Expected: **206 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
 
 ### 3. Reproduce Public `AISHELL-4` Pipeline & Check Environment
 

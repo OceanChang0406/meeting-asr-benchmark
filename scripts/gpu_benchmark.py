@@ -37,10 +37,11 @@ from scripts.benchmark import (
     resolve_cohere_guard,
     validate_yaml_defaults,
 )
-from src.alignment.aligner import align_words_to_turns
+from src.alignment.aligner import align_words_to_turns, is_non_speech_event
 from src.asr.cohere_guard import GuardThresholds
 from src.asr.cohere_mlx import clear_mlx_cache, load_cohere_mlx_model, transcribe_cohere_mlx
 from src.asr.cohere_vllm import (
+    DEFAULT_CUDA_CHUNK_BATCH_SIZE,
     load_cohere_transformers_cuda,
     transformers_revision,
     transcribe_cohere_transformers_cuda,
@@ -61,8 +62,9 @@ from src.eval.metrics import (
     compute_der,
     load_diarization_turns_from_benchmark_json,
     load_turns_from_benchmark_json,
+    normalize_eval_text,
 )
-from src.eval.provenance import collect_provenance
+from src.eval.provenance import collect_provenance, compute_config_sha256, verify_bundle_integrity
 from src.pipeline.fast import (
     MODELS,
     _build_aligned_result,
@@ -232,6 +234,8 @@ class PersistentBenchmarkRunner:
         max_fallback_ratio: float = DEFAULT_MAX_FALLBACK_RATIO,
         local_files_only: bool = True,
         cohere_guard: GuardThresholds | None = None,
+        max_chunks_per_batch: int = DEFAULT_CUDA_CHUNK_BATCH_SIZE,
+        cuda_dtype: str = "bfloat16",
     ) -> None:
         self.backend = backend
         self.transcript_mode = transcript_mode
@@ -250,6 +254,8 @@ class PersistentBenchmarkRunner:
         self.max_fallback_ratio = max_fallback_ratio
         self.local_files_only = local_files_only
         self.cohere_guard = cohere_guard
+        self.max_chunks_per_batch = int(max_chunks_per_batch)
+        self.cuda_dtype = cuda_dtype
 
         self._loaded = False
         self._asr_model: Any = None
@@ -259,6 +265,7 @@ class PersistentBenchmarkRunner:
         self._diarizer: Any = None
         self._diarizer_device_used: str = ""
         self._asr_devices: list[str] | None = None
+        self._asr_dtypes: list[str] | None = None
         self._senko_device_actual: str | None = None
         self._asr_setup_seconds = 0.0
         self._diarizer_setup_seconds = 0.0
@@ -283,9 +290,14 @@ class PersistentBenchmarkRunner:
             self._diarizer_setup_seconds = 0.0
 
         elif self.backend in {"cohere-2b-cuda-senko", "cohere-nano-cuda-senko"}:
-            processor, model, t_asr = load_cohere_transformers_cuda(
-                repo, local_files_only=self.local_files_only
-            )
+            if self.cuda_dtype == "bfloat16":
+                processor, model, t_asr = load_cohere_transformers_cuda(
+                    repo, local_files_only=self.local_files_only
+                )
+            else:
+                processor, model, t_asr = load_cohere_transformers_cuda(
+                    repo, dtype=self.cuda_dtype, local_files_only=self.local_files_only
+                )
             diarizer, dev_used, t_diar = load_senko_diarizer(
                 device=self.senko_device, warmup=False, mer_cos=self.senko_mer_cos
             )
@@ -295,6 +307,7 @@ class PersistentBenchmarkRunner:
             self._diarizer = diarizer
             self._diarizer_device_used = dev_used
             self._asr_devices = parameter_devices(model)
+            self._asr_dtypes = parameter_dtypes(model)
             self._senko_device_actual = getattr(diarizer, "device", None)
             self._asr_setup_seconds = t_asr
             self._diarizer_setup_seconds = t_diar
@@ -361,6 +374,12 @@ class PersistentBenchmarkRunner:
             "senko_device_actual": self._senko_device_actual,
         }
 
+    def model_dtypes_report(self) -> dict[str, Any]:
+        """Observed parameter dtypes read from loaded ASR weights (None when unreadable)."""
+        return {
+            "asr_parameter_dtypes": self._asr_dtypes,
+        }
+
     def run_once(self, audio: Path, audio_duration: float) -> dict[str, Any]:
         """Execute one inference pass using already-loaded weights."""
         if not self._loaded:
@@ -414,6 +433,8 @@ class PersistentBenchmarkRunner:
             }
             if self.cohere_guard is not None:
                 cuda_kwargs["cohere_guard"] = self.cohere_guard
+            if self.max_chunks_per_batch != DEFAULT_CUDA_CHUNK_BATCH_SIZE:
+                cuda_kwargs["max_chunks_per_batch"] = self.max_chunks_per_batch
             asr_out = transcribe_cohere_transformers_cuda(
                 self._asr_processor,
                 self._asr_model,
@@ -518,6 +539,14 @@ def parameter_devices(model: Any) -> list[str] | None:
         return None
 
 
+def parameter_dtypes(model: Any) -> list[str] | None:
+    """Distinct dtypes holding an ASR model's parameters, or None when they cannot be read."""
+    try:
+        return sorted({str(parameter.dtype) for parameter in model.parameters()})
+    except (AttributeError, TypeError):
+        return None
+
+
 def find_cuda_device_fallbacks(device_report: dict[str, Any]) -> list[str]:
     """Reasons a CUDA backend is not running where its name claims; empty means it stays on the GPU."""
     problems: list[str] = []
@@ -603,11 +632,124 @@ def group_spec(name: str) -> tuple[str, str] | None:
     return None
 
 
-def group_status(group_dir: Path, *, backend: str, audio: str) -> tuple[str, list[str]]:
+CUDA_TRANSFORMERS_BACKENDS = frozenset({"cohere-2b-cuda-senko", "cohere-nano-cuda-senko"})
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_valid_sha256(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+
+
+def _timed_text_items_problems(name: str, field_name: str, items: Any) -> list[str]:
+    """Validate that a list field ('turns' or 'segments') holds well-formed timed text objects."""
+    if not isinstance(items, list):
+        return [f"{name} is missing list field '{field_name}'"]
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            return [f"{name} {field_name}[{idx}] is not an object"]
+        start = item.get("start")
+        end = item.get("end")
+        if (
+            isinstance(start, bool)
+            or isinstance(end, bool)
+            or not isinstance(start, (int, float))
+            or not isinstance(end, (int, float))
+            or not math.isfinite(float(start))
+            or not math.isfinite(float(end))
+            or float(end) < float(start)
+        ):
+            return [f"{name} {field_name}[{idx}] has invalid start/end timestamps"]
+        speaker = item.get("speaker")
+        if speaker is not None and not isinstance(speaker, str):
+            return [f"{name} {field_name}[{idx}] has invalid speaker field"]
+        if not isinstance(item.get("text"), str):
+            return [f"{name} {field_name}[{idx}] is missing string field 'text'"]
+    return []
+
+
+def _is_scorable_speech_text(text: str) -> bool:
+    """True when text contains alphanumeric speech outside non-speech event tags."""
+    stripped = text.strip()
+    return bool(stripped) and not is_non_speech_event(stripped) and bool(normalize_eval_text(stripped))
+
+
+def _has_scorable_speech(items: list[Any]) -> bool:
+    return any(
+        isinstance(item, dict)
+        and isinstance(item.get("text"), str)
+        and _is_scorable_speech_text(item["text"])
+        for item in items
+    )
+
+
+def _prediction_structure_problems(name: str, prediction: dict[str, Any]) -> list[str]:
+    """Check that a prediction JSON has scorable text, turns, and segments.
+
+    Legitimate silent audio (empty text, empty lists) and non-speech event markers pass,
+    while non-empty speech text with empty turns/segments or malformed elements (e.g. null) fail.
+    """
+    problems: list[str] = []
+    text = prediction.get("text")
+    has_text_str = "text" in prediction and isinstance(text, str)
+    if not has_text_str:
+        problems.append(f"{name} is missing string field 'text'")
+
+    turns = prediction.get("turns")
+    segments = prediction.get("segments")
+    turn_problems = (
+        [f"{name} is missing list field 'turns'"]
+        if "turns" not in prediction
+        else _timed_text_items_problems(name, "turns", turns)
+    )
+    segment_problems = (
+        [f"{name} is missing list field 'segments'"]
+        if "segments" not in prediction
+        else _timed_text_items_problems(name, "segments", segments)
+    )
+    problems.extend(turn_problems)
+    problems.extend(segment_problems)
+
+    if has_text_str and _is_scorable_speech_text(text):
+        if isinstance(turns, list) and not turn_problems and not _has_scorable_speech(turns):
+            problems.append(f"{name} has speech text but no scorable turns")
+        if isinstance(segments, list) and not segment_problems and not _has_scorable_speech(segments):
+            problems.append(f"{name} has speech text but no scorable segments")
+    return problems
+
+
+def _extract_guard_total_seconds(result: dict[str, Any]) -> float | None:
+    """Return finite non-negative cohere_guard.seconds.guard_total, or None when missing/invalid."""
+    guard = result.get("cohere_guard")
+    if not isinstance(guard, dict):
+        return None
+    seconds = guard.get("seconds")
+    if not isinstance(seconds, dict):
+        return None
+    val = seconds.get("guard_total")
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    if not math.isfinite(fval) or fval < 0.0:
+        return None
+    return fval
+
+
+def group_status(
+    group_dir: Path,
+    *,
+    backend: str,
+    audio: str,
+    expected_audio_sha256: str | None = None,
+    expected_config_sha256: str | None = None,
+    expected_git_commit: str | None = None,
+    expected_bundle_content_sha256: str | None = None,
+) -> tuple[str, list[str]]:
     """Judge a result directory: "absent", "complete", or "broken" with the reasons.
 
-    Complete means summary.json parses and names this backend and audio, the measured runs are exactly
-    1, 2 and 3, and every run's summary.run<N>.json exists and carries the same audio, backend and run.
+    Complete means summary.json parses and names this backend and audio, passes CUDA device and
+    provenance integrity checks (including audio/config SHA-256 and optional version pins), lists
+    measured runs 1, 2 and 3 exactly once, and every run's summary.run<N>.json exists, matches
+    audio/backend/run, and carries scorable text, turns, and segments fields (silent audio allowed).
     """
     leftovers = sorted(path.name for path in group_dir.glob("summary*.json")) if group_dir.is_dir() else []
     try:
@@ -625,6 +767,65 @@ def group_status(group_dir: Path, *, backend: str, audio: str) -> tuple[str, lis
     for key, expected in (("backend", backend), ("audio", audio)):
         if summary.get(key) != expected:
             problems.append(f"summary.json names {key} {summary.get(key)!r}, expected {expected!r}")
+
+    if backend in CUDA_TRANSFORMERS_BACKENDS:
+        devices = summary.get("devices")
+        if not isinstance(devices, dict):
+            problems.append("summary.json has no devices object")
+        else:
+            for dev_problem in find_cuda_device_fallbacks(devices):
+                problems.append(f"summary.json CUDA device check failed: {dev_problem}")
+
+    provenance = summary.get("provenance")
+    if not isinstance(provenance, dict):
+        problems.append("summary.json has no provenance object")
+    else:
+        audio_sha = provenance.get("audio_sha256")
+        if not _is_valid_sha256(audio_sha):
+            problems.append(f"summary.json has invalid provenance.audio_sha256={audio_sha!r}")
+        elif expected_audio_sha256 is not None and audio_sha.lower() != expected_audio_sha256.lower():
+            problems.append(
+                f"summary.json provenance.audio_sha256={audio_sha!r}, expected {expected_audio_sha256!r}"
+            )
+        config_sha = provenance.get("config_sha256")
+        if not _is_valid_sha256(config_sha):
+            problems.append(f"summary.json has invalid provenance.config_sha256={config_sha!r}")
+        elif expected_config_sha256 is not None and config_sha.lower() != expected_config_sha256.lower():
+            problems.append(
+                f"summary.json provenance.config_sha256={config_sha!r}, expected {expected_config_sha256!r}"
+            )
+        effective_cfg = provenance.get("effective_config")
+        if not isinstance(effective_cfg, dict):
+            problems.append("summary.json is missing provenance.effective_config object")
+        else:
+            recomputed_cfg_sha = compute_config_sha256(effective_cfg)
+            if _is_valid_sha256(config_sha) and recomputed_cfg_sha != config_sha.lower():
+                problems.append(
+                    f"summary.json provenance.config_sha256={config_sha!r} does not match recomputed "
+                    f"effective_config SHA-256 {recomputed_cfg_sha!r}"
+                )
+            if expected_config_sha256 is not None and recomputed_cfg_sha != expected_config_sha256.lower():
+                problems.append(
+                    f"summary.json provenance.effective_config SHA-256={recomputed_cfg_sha!r}, "
+                    f"expected {expected_config_sha256!r}"
+                )
+        if provenance.get("bundle_integrity") == "mismatch":
+            problems.append("summary.json provenance.bundle_integrity reports 'mismatch'")
+        if expected_git_commit is not None and provenance.get("git_commit") != expected_git_commit:
+            problems.append(
+                f"summary.json provenance.git_commit={provenance.get('git_commit')!r}, expected {expected_git_commit!r}"
+            )
+        if expected_bundle_content_sha256 is not None:
+            actual_bundle_sha = provenance.get("bundle_content_sha256")
+            if (
+                not isinstance(actual_bundle_sha, str)
+                or actual_bundle_sha.lower() != expected_bundle_content_sha256.lower()
+            ):
+                problems.append(
+                    f"summary.json provenance.bundle_content_sha256={actual_bundle_sha!r}, "
+                    f"expected {expected_bundle_content_sha256!r}"
+                )
+
     timing = summary.get("warm_inference")
     runs = timing.get("per_run") if isinstance(timing, dict) else None
     if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
@@ -656,6 +857,7 @@ def group_status(group_dir: Path, *, backend: str, audio: str) -> tuple[str, lis
             value = prediction.get(key)
             if type(value) is not type(expected) or value != expected:
                 problems.append(f"{name} has {key}={value!r}, expected {expected!r}")
+        problems.extend(_prediction_structure_problems(name, prediction))
     return ("broken", problems) if problems else ("complete", [])
 
 
@@ -870,14 +1072,8 @@ def run_concurrency_sweep(
     return results_by_mode
 
 
-def main() -> None:
-    load_dotenv()
-    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    pre = argparse.ArgumentParser(add_help=False)
-    pre.add_argument("--config", type=Path, default=None)
-    known, _ = pre.parse_known_args()
-    yaml_defaults = load_yaml_defaults(known.config)
-
+def build_gpu_benchmark_parser(yaml_defaults: dict[str, Any] | None = None) -> argparse.ArgumentParser:
+    """Build the shared CLI parser for gpu_benchmark.py and Notebook expected-config checks."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--backend", choices=tuple(MODELS.keys()), required=True)
@@ -900,6 +1096,15 @@ def main() -> None:
     parser.add_argument("--max-fallback-ratio", type=float, default=DEFAULT_MAX_FALLBACK_RATIO)
     parser.add_argument("--warmup-runs", type=int, default=1)
     parser.add_argument("--measure-runs", type=int, default=3)
+    parser.add_argument(
+        "--max-chunks-per-batch",
+        type=int,
+        default=None,
+        help=(
+            f"Max chunks per CUDA Transformers generate batch "
+            f"(default: {DEFAULT_CUDA_CHUNK_BATCH_SIZE}; CUDA Transformers backends only)"
+        ),
+    )
     parser.add_argument(
         "--save-predictions",
         action="store_true",
@@ -927,6 +1132,82 @@ def main() -> None:
         except ValueError as exc:
             parser.error(str(exc))
         parser.set_defaults(**validated_defaults)
+    return parser
+
+
+def build_effective_config(
+    args: argparse.Namespace,
+    *,
+    cohere_guard: GuardThresholds | None,
+    resolved_max_chunks: int,
+    cuda_dtype: str = "bfloat16",
+    rep: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the canonical effective_config dictionary used for provenance and config_sha256."""
+    rep_data = rep or {}
+    effective_config: dict[str, Any] = {
+        "backend": args.backend,
+        "transcript_mode": rep_data.get("transcript_mode", args.transcript_mode),
+        "senko_segments": args.senko_segments,
+        "senko_mer_cos": rep_data.get("senko_mer_cos", args.senko_mer_cos),
+        "senko_device": args.senko_device,
+        "pyannote_mode": args.pyannote_mode,
+        "pyannote_device": args.pyannote_device,
+        "vllm_model": args.vllm_model,
+        "overlap_min_sec": args.overlap_min_sec,
+        "fallback_pad_sec": args.fallback_pad_sec,
+        "fallback_merge_gap": args.fallback_merge_gap,
+        "min_window_overlap_sec": args.min_window_overlap_sec,
+        "max_window_seconds": args.max_window_seconds,
+        "max_fallback_ratio": args.max_fallback_ratio,
+        "warmup_runs": args.warmup_runs,
+        "measure_runs": args.measure_runs,
+        "concurrency": args.concurrency,
+        "concurrency_mode": args.concurrency_mode,
+        "requests_per_level": args.requests_per_level,
+        "allow_online": args.allow_online,
+        "gpu_hourly_cost": args.gpu_hourly_cost,
+        "currency": args.currency,
+    }
+    if args.backend in CUDA_TRANSFORMERS_BACKENDS:
+        effective_config["max_chunks_per_batch"] = resolved_max_chunks
+        effective_config["cuda_dtype"] = cuda_dtype
+    if cohere_guard is not None:
+        effective_config.update(cohere_guard_effective_config(cohere_guard))
+    return effective_config
+
+
+def expected_config_for_argv(argv: list[str]) -> tuple[dict[str, Any], str]:
+    """Resolve (effective_config, config_sha256) for a gpu_benchmark.py CLI invocation."""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, default=None)
+    known, _ = pre.parse_known_args(argv)
+    yaml_defaults = load_yaml_defaults(known.config)
+    parser = build_gpu_benchmark_parser(yaml_defaults)
+    args = parser.parse_args(argv)
+    cohere_guard = resolve_cohere_guard(args, parser)
+    resolved_max_chunks = (
+        args.max_chunks_per_batch
+        if args.max_chunks_per_batch is not None
+        else DEFAULT_CUDA_CHUNK_BATCH_SIZE
+    )
+    cfg = build_effective_config(
+        args,
+        cohere_guard=cohere_guard,
+        resolved_max_chunks=resolved_max_chunks,
+    )
+    return cfg, compute_config_sha256(cfg)
+
+
+def main() -> None:
+    load_dotenv()
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=Path, default=None)
+    known, _ = pre.parse_known_args()
+    yaml_defaults = load_yaml_defaults(known.config)
+
+    parser = build_gpu_benchmark_parser(yaml_defaults)
     args = parser.parse_args()
     cohere_guard = resolve_cohere_guard(args, parser)
 
@@ -941,6 +1222,26 @@ def main() -> None:
         parser.error("--requests-per-level must be >= 0")
     if args.concurrency and args.backend != "cohere-2b-vllm-senko":
         parser.error("--concurrency is only supported with --backend cohere-2b-vllm-senko")
+    if args.max_chunks_per_batch is not None:
+        if args.max_chunks_per_batch <= 0:
+            parser.error("--max-chunks-per-batch must be a positive integer")
+        if args.backend not in CUDA_TRANSFORMERS_BACKENDS:
+            parser.error(
+                "--max-chunks-per-batch is only supported with CUDA Transformers backends "
+                "(cohere-2b-cuda-senko, cohere-nano-cuda-senko)"
+            )
+    resolved_max_chunks = (
+        args.max_chunks_per_batch
+        if args.max_chunks_per_batch is not None
+        else DEFAULT_CUDA_CHUNK_BATCH_SIZE
+    )
+
+    bundle_integrity = verify_bundle_integrity(REPO_ROOT)
+    if bundle_integrity["status"] == "mismatch":
+        raise RuntimeError(
+            "Bundle integrity check failed: unpacked files do not match .bundle_version.json "
+            f"(expected={bundle_integrity['expected_sha256']}, actual={bundle_integrity['actual_sha256']})"
+        )
 
     with wave.open(str(args.audio), "rb") as wf:
         if (wf.getframerate(), wf.getnchannels(), wf.getsampwidth()) != (16000, 1, 2):
@@ -976,6 +1277,7 @@ def main() -> None:
         max_fallback_ratio=args.max_fallback_ratio,
         local_files_only=not args.allow_online,
         cohere_guard=cohere_guard,
+        max_chunks_per_batch=resolved_max_chunks,
     )
 
     try:
@@ -1042,16 +1344,31 @@ def main() -> None:
                 )
                 prediction_files[idx - 1] = name
 
-        per_run = [
-            {
+        has_guard_payload = any("cohere_guard" in res for res in warm_results)
+        guard_totals: list[float] = []
+        missing_guard_runs: list[int] = []
+        per_run: list[dict[str, Any]] = []
+        for idx, (res, e2e) in enumerate(zip(warm_results, warm_e2e_list), start=1):
+            row: dict[str, Any] = {
                 "run": idx,
                 "processing_seconds": round(float(res["processing_seconds"]), 4),
                 "end_to_end_seconds": round(e2e, 4),
                 "rtf": round(float(res["processing_seconds"]) / duration, 4),
                 "prediction_file": prediction_files[idx - 1],
             }
-            for idx, (res, e2e) in enumerate(zip(warm_results, warm_e2e_list), start=1)
-        ]
+            if has_guard_payload:
+                gt_sec = _extract_guard_total_seconds(res)
+                row["guard_total_seconds"] = round(gt_sec, 4) if gt_sec is not None else None
+                if gt_sec is not None:
+                    guard_totals.append(gt_sec)
+                else:
+                    missing_guard_runs.append(idx)
+            per_run.append(row)
+        cohere_guard_summary: dict[str, float] | None = (
+            summarize_latencies(guard_totals)
+            if (has_guard_payload and not missing_guard_runs and guard_totals)
+            else None
+        )
 
         rep = warm_results[-1]
         warm_mean_proc = mean(warm_proc_list)
@@ -1085,32 +1402,13 @@ def main() -> None:
         raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         peak_ram_bytes = raw_rss * 1024 if sys.platform.startswith("linux") else raw_rss
         env_report = collect_env_report()
-        effective_config = {
-            "backend": args.backend,
-            "transcript_mode": rep.get("transcript_mode", args.transcript_mode),
-            "senko_segments": args.senko_segments,
-            "senko_mer_cos": rep.get("senko_mer_cos", args.senko_mer_cos),
-            "senko_device": args.senko_device,
-            "pyannote_mode": args.pyannote_mode,
-            "pyannote_device": args.pyannote_device,
-            "vllm_model": args.vllm_model,
-            "overlap_min_sec": args.overlap_min_sec,
-            "fallback_pad_sec": args.fallback_pad_sec,
-            "fallback_merge_gap": args.fallback_merge_gap,
-            "min_window_overlap_sec": args.min_window_overlap_sec,
-            "max_window_seconds": args.max_window_seconds,
-            "max_fallback_ratio": args.max_fallback_ratio,
-            "warmup_runs": args.warmup_runs,
-            "measure_runs": args.measure_runs,
-            "concurrency": args.concurrency,
-            "concurrency_mode": args.concurrency_mode,
-            "requests_per_level": args.requests_per_level,
-            "allow_online": args.allow_online,
-            "gpu_hourly_cost": args.gpu_hourly_cost,
-            "currency": args.currency,
-        }
-        if cohere_guard is not None:
-            effective_config.update(cohere_guard_effective_config(cohere_guard))
+        effective_config = build_effective_config(
+            args,
+            cohere_guard=cohere_guard,
+            resolved_max_chunks=resolved_max_chunks,
+            cuda_dtype=runner.cuda_dtype,
+            rep=rep,
+        )
         device_label = (
             env_report.get("gpu_name")
             or ("cuda" if env_report.get("cuda_available") else None)
@@ -1124,6 +1422,29 @@ def main() -> None:
         if accuracy is not None:
             accuracy["measured_run"] = len(warm_results)
 
+        provenance = collect_provenance(
+            repo_root=REPO_ROOT,
+            audio_path=args.audio,
+            effective_config=effective_config,
+            model_revisions=rep.get("models"),
+            device=device_label,
+        )
+        provenance["observed_model_dtypes"] = runner.model_dtypes_report()
+
+        warm_inference_payload: dict[str, Any] = {
+            "runs": len(warm_results),
+            "per_run": per_run,
+            "processing_seconds": summarize_latencies(warm_proc_list),
+            "end_to_end_seconds": summarize_latencies(warm_e2e_list),
+            "rtf": round(warm_mean_proc / duration, 4),
+            "gpu_telemetry": warm_gpu_tel,
+            **throughput_cost,
+            "currency": args.currency,
+            "gpu_hourly_cost": args.gpu_hourly_cost,
+        }
+        if has_guard_payload:
+            warm_inference_payload["cohere_guard_seconds"] = cohere_guard_summary
+
         payload = {
             "backend": args.backend,
             "models": rep.get("models"),
@@ -1132,13 +1453,7 @@ def main() -> None:
             "devices": runner.device_report(),
             "audio": args.audio.name,
             "audio_seconds": round(duration, 4),
-            "provenance": collect_provenance(
-                repo_root=REPO_ROOT,
-                audio_path=args.audio,
-                effective_config=effective_config,
-                model_revisions=rep.get("models"),
-                device=device_label,
-            ),
+            "provenance": provenance,
             "cold_start": {
                 "model_load_seconds": round(cold_load_seconds, 4),
                 "first_inference_processing_seconds": first_warmup_proc,
@@ -1148,17 +1463,7 @@ def main() -> None:
                     else round(cold_load_seconds, 4)
                 ),
             },
-            "warm_inference": {
-                "runs": len(warm_results),
-                "per_run": per_run,
-                "processing_seconds": summarize_latencies(warm_proc_list),
-                "end_to_end_seconds": summarize_latencies(warm_e2e_list),
-                "rtf": round(warm_mean_proc / duration, 4),
-                "gpu_telemetry": warm_gpu_tel,
-                **throughput_cost,
-                "currency": args.currency,
-                "gpu_hourly_cost": args.gpu_hourly_cost,
-            },
+            "warm_inference": warm_inference_payload,
             "resources": {
                 "peak_vram_bytes": warm_peak_vram_bytes,
                 "peak_vram_source": vram_source,
@@ -1170,7 +1475,13 @@ def main() -> None:
             "concurrency_sweep": concurrency_sweep,
         }
         if rep.get("cohere_guard") is not None:
-            payload["cohere_guard"] = rep["cohere_guard"]
+            payload["cohere_guard"] = {
+                **rep["cohere_guard"],
+                "representative_run": len(warm_results),
+                "measured_runs_count": len(guard_totals),
+                "missing_guard_runs": missing_guard_runs,
+                "measured_runs_guard_total_seconds": cohere_guard_summary,
+            }
     finally:
         runner.close()
 

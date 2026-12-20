@@ -135,18 +135,19 @@ A dash marks an unmeasured M4 configuration. Insertions count edits across the e
 
 ### CUDA repetition guard (opt-in)
 
-The guard-off values come from P-003B. Separate, later runs used `--cohere-guard` on L4 (`overlap_3m`: 3 warm runs; `short_4m`: 1 warm run control):
+The guard-off values come from P-003B. Separate, later runs used `--cohere-guard` on L4 (`overlap_3m`: 3 warm runs; `short_4m`: 1 warm run control). `Guard s (mean)` is the mean of `cohere_guard.seconds.guard_total` across the measured runs (excluding warmup) and is already included in `Warm Process s` / `asr_seconds` (not additive):
 
-| Slice | Backend | Warm Process s (mean) | Peak Torch GiB | Guard Trigger / Adopt | Guard s | CER off → on | cpCER off → on | DER ±0.25 s off → on |
+| Slice | Backend | Warm Process s (mean) | Peak Torch GiB | Guard Trigger / Adopt | Guard s (mean) | CER off → on | cpCER off → on | DER ±0.25 s off → on |
 |---|---|---:|---:|---|---:|---:|---:|---:|
-| `overlap_3m` | `cohere-2b-cuda-senko` | 10.07 | 4.695 | `1 / 1` (chunk 1) | 3.33 | `32.28% → 26.35%` | `38.50% → 32.00%` | `21.12% → 21.73%` |
-| `overlap_3m` | `cohere-nano-cuda-senko` | 9.48 | 1.529 | `1 / 0` (reverted) | 3.54 | `37.94% → 37.94%` | `69.30% → 43.51%` | `32.88% → 20.74%` |
+| `overlap_3m` | `cohere-2b-cuda-senko` | 10.07 | 4.695 | `1 / 1` (chunk 1) | 3.34 | `32.28% → 26.35%` | `38.50% → 32.00%` | `21.12% → 21.73%` |
+| `overlap_3m` | `cohere-nano-cuda-senko` | 9.48 | 1.529 | `1 / 0` (reverted) | 3.48 | `37.94% → 37.94%` | `69.30% → 43.51%` | `32.88% → 20.74%` |
 | `short_4m` | `cohere-2b-cuda-senko` | 5.00 | 4.944 | `0 / 0` | 0.02 | `14.78% → 14.78%` | `17.21% → 17.21%` | `2.91% → 2.91%` |
 | `short_4m` | `cohere-nano-cuda-senko` | 3.98 | 1.779 | `0 / 0` | 0.02 | `19.84% → 19.84%` | `21.15% → 21.15%` | `2.12% → 2.12%` |
 
-- For **2B** on `overlap_3m`, splitting chunk 1 (`42` phrase repeats) reduced total insertions from `100` to `37`, edits from `348` to `284` (`-5.93 pp` CER, `-6.50 pp` cpCER), and max phrase repeats from `42` to `2`.
-- For **Nano** on `overlap_3m`, the left half still repeated (`50` repeats), so the guard reverted cleanly and kept the original text (`1,219` chars identical); the `cpCER`/`DER` shift (`69.30% → 43.51%`, `32.88% → 20.74%`) coincided with different diarization across separate Colab runs (`missed_speech_sec` `46.57 s` vs `28.94 s`).
+- For **2B** on `overlap_3m`, splitting chunk 1 (`42` phrase repeats) reduced total insertions from `100` to `37`, edits from `348` to `284` (`-5.93 pp` CER, `-6.50 pp` cpCER), and max phrase repeats from `42` to `2`. Per-run `guard_total` values were `3.3343`, `3.3571`, and `3.3251 s` (mean `3.3388 s`, reported as `3.34 s`; the earlier summary reported only run 3, `3.33 s`).
+- For **Nano** on `overlap_3m`, the left half still repeated (`50` repeats), so the guard reverted cleanly and kept the original text (`1,219` chars identical); the `cpCER`/`DER` shift (`69.30% → 43.51%`, `32.88% → 20.74%`) coincided with different diarization across separate Colab runs (`missed_speech_sec` `46.57 s` vs `28.94 s`). Per-run `guard_total` values were `3.4575`, `3.4602`, and `3.5364 s` (mean `3.4847 s`, reported as `3.48 s`; the earlier summary reported only run 3, `3.54 s`).
 - On low-overlap `short_4m`, neither model triggered any re-run, overhead stayed under `0.02 s`, and scores matched identically.
+- **Historical provenance note**: Those later L4 guard and micro-batch runs executed from an unpacked `840bfc4` bundle with local patches applied; their summaries therefore still recorded `git_commit = 840bfc4` and `git_dirty = false`, and the `medium_25m` 2B full-batch vs micro-batch summaries shared the same `config_sha256` because `max_chunks_per_batch` and `cuda_dtype` were not yet recorded in `effective_config`. Starting with the current revision, deploy bundles embed a deterministic `bundle_content_sha256` verified on startup, and CUDA runs record both `max_chunks_per_batch` and `cuda_dtype` in `effective_config` (plus observed parameter dtypes under `provenance.observed_model_dtypes`).
 
 ### Natural long meeting (`medium_25m` · 1,500 s · 46 chunks · `--cohere-guard`)
 
@@ -176,7 +177,7 @@ Without chunk micro-batching, pushing all `111` chunks into Cohere's convolution
 
 | Target / Suite | Verified | Not Yet Executed |
 |---|---|---|
-| Full offline unit & mock suite (`194` tests) | **194/194 Pass** (repo root & `/tmp`) | — |
+| Full offline unit & mock suite (`206` tests) | **206/206 Pass** (repo root & `/tmp`) | — |
 | Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** + **L4 `overlap_3m`, `short_4m`, `medium_25m`, `long_60m_synthetic`** | — |
 | `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; the L4 rebuild reproduced the published manifest for all five slices | — |
 | CUDA Transformers (`cohere-*-cuda-senko`) on **NVIDIA L4** | **5 AISHELL-4 slices verified on live L4** (`18` unguarded runs across 3 short slices + `--cohere-guard` & `micro-batch 16` runs through `60m`) | Multi-run warm stats on `25m`/`60m`; GPUTW RTX 3090 / RTX 5090 hardware runs |

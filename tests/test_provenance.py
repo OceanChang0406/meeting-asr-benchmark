@@ -20,6 +20,7 @@ from src.eval.provenance import (
     collect_provenance,
     compute_config_sha256,
     resolve_git_provenance,
+    verify_bundle_integrity,
 )
 
 
@@ -111,7 +112,7 @@ class TestProvenanceAndCompatibility(unittest.TestCase):
     def test_export_deploy_bundle_embeds_bundle_version_file(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             out_tgz = Path(tmpdir) / "bundle.tar.gz"
-            export_deploy_bundle(out_tgz, repo_root=Path(__file__).resolve().parent.parent)
+            stats = export_deploy_bundle(out_tgz, repo_root=Path(__file__).resolve().parent.parent)
             with tarfile.open(out_tgz, "r:gz") as tf:
                 names = tf.getnames()
                 self.assertIn(f"ASR/{BUNDLE_VERSION_FILE}", names)
@@ -120,6 +121,68 @@ class TestProvenanceAndCompatibility(unittest.TestCase):
                 meta = json.loads(member.read().decode("utf-8"))
                 self.assertIn("git_commit", meta)
                 self.assertIn("exported_at_utc", meta)
+                self.assertRegex(meta.get("bundle_content_sha256") or "", r"^[0-9a-f]{64}$")
+                self.assertEqual(meta["bundle_content_sha256"], stats["bundle_content_sha256"])
+                self.assertEqual(meta["bundle_file_count"], stats["bundle_file_count"])
+
+    def test_unpacked_bundle_integrity_verifies_and_detects_tampering(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_tgz = Path(tmpdir) / "bundle.tar.gz"
+            stats = export_deploy_bundle(out_tgz, repo_root=Path(__file__).resolve().parent.parent)
+            unpack_dir = Path(tmpdir) / "unpacked"
+            unpack_dir.mkdir()
+            with tarfile.open(out_tgz, "r:gz") as tf:
+                tf.extractall(unpack_dir, filter="data")
+            bundle_root = unpack_dir / "ASR"
+
+            ok = verify_bundle_integrity(bundle_root)
+            self.assertEqual(ok["status"], "verified")
+            self.assertEqual(ok["source"], "bundle")
+            _, dirty_ok = resolve_git_provenance(bundle_root)
+            self.assertEqual(dirty_ok, stats["git_dirty"])
+
+            # Pin git_dirty=False in .bundle_version.json while keeping bundle_content_sha256 intact
+            meta_path = bundle_root / BUNDLE_VERSION_FILE
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["git_dirty"] = False
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            _, dirty_clean = resolve_git_provenance(bundle_root)
+            self.assertFalse(dirty_clean)
+
+            prov_ok = collect_provenance(
+                repo_root=bundle_root,
+                audio_path=bundle_root / "README.md",
+                effective_config={"max_chunks_per_batch": 16, "cuda_dtype": "bfloat16"},
+            )
+            self.assertEqual(prov_ok["bundle_integrity"], "verified")
+            self.assertEqual(prov_ok["bundle_content_sha256"], ok["actual_sha256"])
+
+            # Tamper with an allowlisted source file -> mismatch & git_dirty=True
+            target = bundle_root / "src" / "eval" / "provenance.py"
+            target.write_text(target.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
+            bad = verify_bundle_integrity(bundle_root)
+            self.assertEqual(bad["status"], "mismatch")
+            _, dirty_bad = resolve_git_provenance(bundle_root)
+            self.assertTrue(dirty_bad)
+
+            # Legacy bundle without bundle_content_sha256 stays 'unknown' (not falsely rejected)
+            meta_path.write_text(
+                json.dumps({"git_commit": "abc1234", "git_dirty": False}),
+                encoding="utf-8",
+            )
+            legacy = verify_bundle_integrity(bundle_root)
+            self.assertEqual(legacy["status"], "unknown")
+
+    def test_config_sha256_distinguishes_batch_size_and_cuda_dtype(self):
+        base = {"backend": "cohere-2b-cuda-senko", "max_chunks_per_batch": 16, "cuda_dtype": "bfloat16"}
+        self.assertNotEqual(
+            compute_config_sha256(base),
+            compute_config_sha256({**base, "max_chunks_per_batch": 46}),
+        )
+        self.assertNotEqual(
+            compute_config_sha256(base),
+            compute_config_sha256({**base, "cuda_dtype": "float16"}),
+        )
 
     def test_legacy_prediction_json_without_provenance_remains_scorable(self):
         gt = {

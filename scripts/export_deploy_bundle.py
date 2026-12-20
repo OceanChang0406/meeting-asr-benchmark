@@ -15,84 +15,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.eval.provenance import BUNDLE_VERSION_FILE, build_bundle_version_metadata
-
-ALLOWED_ROOT_FILES = frozenset(
-    {
-        "pyproject.toml",
-        "uv.lock",
-        "README.md",
-        "README.zh-TW.md",
-        "CONTRIBUTING.md",
-        "LICENSE",
-        "THIRD_PARTY_NOTICES.md",
-        ".dockerignore",
-        ".env.example",
-        "data/public/aishell4/manifest.json",
-    }
+from src.eval.provenance import (
+    ALLOWED_DIR_PREFIXES,
+    ALLOWED_ROOT_FILES,
+    BUNDLE_VERSION_FILE,
+    FORBIDDEN_FRAGMENTS,
+    FORBIDDEN_SUFFIXES,
+    _has_symlink_component,
+    build_bundle_version_metadata,
+    is_allowed_relpath,
+    is_forbidden_relpath,
 )
-ALLOWED_DIR_PREFIXES = (
-    "configs/",
-    "deploy/",
-    "docs/",
-    "src/",
-    "scripts/",
-    "tests/",
-)
-FORBIDDEN_FRAGMENTS = (
-    "data/audio/",
-    "data/ground_truth/",
-    "data/results/",
-    "data/public/aishell4/raw/",
-    "data/public/aishell4/audio/",
-    "data/public/aishell4/gt/",
-    "data/public/aishell4/results/",
-    ".git/",
-    ".agent/",
-    ".venv",
-    "__pycache__/",
-    ".pytest_cache/",
-)
-FORBIDDEN_SUFFIXES = (".wav", ".flac", ".m4a", ".mp3", ".pyc", ".pyo", ".DS_Store", ".pem", ".key")
-
-
-def _has_symlink_component(repo_root: Path, rel_path: Path) -> bool:
-    """Return True if any path component between repo_root and rel_path (inclusive) is a symlink."""
-    cur = repo_root
-    if cur.is_symlink():
-        return True
-    for part in rel_path.parts:
-        cur = cur / part
-        if cur.is_symlink():
-            return True
-    return False
-
-
-def is_forbidden_relpath(rel_posix: str) -> bool:
-    """Return True if rel_posix matches private data, real env files, caches, or media artifacts."""
-    if rel_posix == BUNDLE_VERSION_FILE:
-        return True
-    if any(frag in rel_posix for frag in FORBIDDEN_FRAGMENTS):
-        return True
-    if rel_posix.endswith(FORBIDDEN_SUFFIXES):
-        return True
-    name = Path(rel_posix).name
-    if name == ".env":
-        return True
-    if name.startswith(".env.") and rel_posix != ".env.example":
-        return True
-    if name.endswith(".env"):
-        return True
-    return False
-
-
-def is_allowed_relpath(rel_posix: str) -> bool:
-    """Return True if rel_posix is within the audited public bundle scope and not forbidden."""
-    if is_forbidden_relpath(rel_posix):
-        return False
-    if rel_posix in ALLOWED_ROOT_FILES:
-        return True
-    return rel_posix.startswith(ALLOWED_DIR_PREFIXES)
 
 
 def _git_tracked_relpaths(repo_root: Path) -> list[str]:
@@ -171,7 +104,8 @@ def export_deploy_bundle(out_path: Path, repo_root: Path = REPO_ROOT) -> dict[st
         if not is_allowed_relpath(rel_posix) or _has_symlink_component(repo_root, Path(rel_posix)):
             raise AssertionError(f"Refusing to bundle disallowed path: {rel_posix}")
 
-    meta = build_bundle_version_metadata(repo_root)
+    rel_paths = [p.relative_to(repo_root).as_posix() for p in paths]
+    meta = build_bundle_version_metadata(repo_root, rel_paths=rel_paths)
     if not meta.get("git_commit"):
         raise RuntimeError(f"Missing verifiable git_commit for bundle export from {repo_root}")
 
@@ -198,6 +132,8 @@ def export_deploy_bundle(out_path: Path, repo_root: Path = REPO_ROOT) -> dict[st
         "size_bytes": out_path.stat().st_size,
         "git_commit": meta.get("git_commit"),
         "git_dirty": meta.get("git_dirty"),
+        "bundle_content_sha256": meta.get("bundle_content_sha256"),
+        "bundle_file_count": meta.get("bundle_file_count"),
     }
 
 
@@ -213,7 +149,8 @@ def main() -> None:
     stats = export_deploy_bundle(args.out)
     print(
         f"Exported {stats['file_count']} files ({stats['size_bytes']} bytes, "
-        f"sha256={stats['sha256']}, commit={stats['git_commit']}, dirty={stats['git_dirty']}) -> {stats['out_path']}"
+        f"sha256={stats['sha256']}, content_sha256={stats['bundle_content_sha256']}, "
+        f"commit={stats['git_commit']}, dirty={stats['git_dirty']}) -> {stats['out_path']}"
     )
 
 

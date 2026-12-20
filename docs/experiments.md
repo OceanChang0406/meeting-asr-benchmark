@@ -123,18 +123,61 @@ After checking the smoke results, run `HF_HUB_OFFLINE=1 run_l4_slice short_4m`. 
 
 ### Later CUDA guard experiment
 
-Use a revision with CUDA guard support for the example below. The current implementation batches at most 16 chunks at a time by default.
+Use a revision with CUDA guard, bundle content fingerprinting, and `--max-chunks-per-batch` support (default `16`). Pre-populate the Hugging Face cache for `CohereLabs/cohere-transcribe-2.0` and `CohereLabs/cohere-transcribe-2.0-nano` before running offline with `--no-allow-online`, and run `scripts/prepare_aishell4.py --allow-online` once if the public slices are not yet on disk.
+
+> **Historical provenance note**: The earlier L4 guard and micro-batch runs recorded in [docs/benchmarks.md](benchmarks.md#cuda-repetition-guard-opt-in) were executed from an unpacked `840bfc4` bundle with local patches applied, so their summaries still showed `git_commit = 840bfc4` and `git_dirty = false`. They also predated `max_chunks_per_batch` and `cuda_dtype` in `effective_config` (so `medium_25m` 2B full-batch and micro-batch shared the same `config_sha256`), and their `summary.cohere_guard` reflected the last measured run rather than the multi-run mean. On `long_60m_synthetic`, pushing all `111` chunks in a single full batch historically failed in `F.conv2d` (`canUse32BitIndexMath`); only the `micro-batch 16` command is included below.
 
 ```bash
-# Warm persistent L4 run with --cohere-guard and per-run saved predictions
-python scripts/gpu_benchmark.py --config configs/cuda_default.yaml \
-  --backend cohere-2b-cuda-senko \
-  --audio data/public/aishell4/audio/overlap_3m.wav \
-  --gt data/public/aishell4/gt/overlap_3m_gt.json \
-  --senko-device cuda --warmup-runs 1 --measure-runs 3 \
-  --save-predictions --cohere-guard \
-  --out /tmp/overlap_3m_2b_guard.json
+set -euo pipefail
+data=data/public/aishell4
+out="$(mktemp -d)"
+printf 'Isolated guard results directory: %s\n' "$out"
+
+# Verify CUDA host and all five public AISHELL-4 slices against the published manifest
+python deploy/cuda/check_env.py --require-cuda --require-gpu "NVIDIA L4" --out "$out/env_check.json"
+python scripts/prepare_aishell4.py --verify-only --manifest "$data/manifest.json" \
+  --slices smoke_45s short_4m overlap_3m medium_25m long_60m_synthetic
+
+run_guard_case() {
+  local tag="$1" backend="$2" slice="$3" warmup="$4" measure="$5" batch="$6"
+  local dir="$out/$tag"
+  local gt="$data/gt/${slice}_gt.json"
+  mkdir -p "$dir"
+  python scripts/gpu_benchmark.py --config configs/cuda_default.yaml \
+    --backend "$backend" \
+    --audio "$data/audio/$slice.wav" \
+    --gt "$gt" \
+    --senko-device cuda \
+    --no-allow-online \
+    --max-chunks-per-batch "$batch" \
+    --warmup-runs "$warmup" \
+    --measure-runs "$measure" \
+    --save-predictions \
+    --cohere-guard \
+    --out "$dir/summary.json"
+  local preds=("$dir"/summary.run*.json)
+  python scripts/score.py "$gt" "${preds[@]}" --collar 0.25 --out "$dir/score.json"
+}
+
+# overlap_3m (1 warmup, 3 measured runs)
+run_guard_case overlap_3m_nano_guard cohere-nano-cuda-senko overlap_3m 1 3 16
+run_guard_case overlap_3m_2b_guard   cohere-2b-cuda-senko   overlap_3m 1 3 16
+
+# short_4m control (1 warmup, 1 measured run)
+run_guard_case short_4m_nano_guard cohere-nano-cuda-senko short_4m 1 1 16
+run_guard_case short_4m_2b_guard   cohere-2b-cuda-senko   short_4m 1 1 16
+
+# medium_25m (46 chunks): full-batch (46) for Nano and 2B, plus 2B micro-batch (16)
+run_guard_case medium_25m_nano_full46 cohere-nano-cuda-senko medium_25m 1 1 46
+run_guard_case medium_25m_2b_full46   cohere-2b-cuda-senko   medium_25m 1 1 46
+run_guard_case medium_25m_2b_mb16     cohere-2b-cuda-senko   medium_25m 1 1 16
+
+# long_60m_synthetic (111 chunks, stress_test_only): micro-batch 16 only (0 warmup, 1 measured run)
+run_guard_case long_60m_nano_mb16 cohere-nano-cuda-senko long_60m_synthetic 0 1 16
+run_guard_case long_60m_2b_mb16   cohere-2b-cuda-senko   long_60m_synthetic 0 1 16
 ```
+
+`warm_inference.cohere_guard_seconds` summarizes `cohere_guard.seconds.guard_total` across measured runs only (excluding warmup) and is already included in `asr_seconds` / `processing_seconds`. `cohere_guard.representative_run` marks which run populated the detailed window records; `max_chunks_per_batch` and `cuda_dtype` are recorded in `provenance.effective_config`, and readable ASR weight dtypes appear under `provenance.observed_model_dtypes`.
 
 ## 1. Separating Cold Model Load from Warm Inference
 
@@ -153,5 +196,5 @@ python scripts/gpu_benchmark.py --config configs/cuda_default.yaml \
 
 - **GPU Gate (`--require-cuda`)**: `deploy/cuda/check_env.py --require-cuda` is invoked before downloading datasets or models in Colab L4 Steps 2, 3 and 4 and by default (`REQUIRE_CUDA=1`) in `deploy/cuda/run_gputw_benchmark.sh`, ensuring diagnostic JSON (`env_check.json`) is saved even when halting on missing CUDA. `--require-gpu "NVIDIA L4"` adds the GPU model: CUDA being available on another card also stops the run.
 - **On-GPU Check**: `scripts/gpu_benchmark.py` refuses to run a `cohere-*-cuda-senko` backend when an ASR weight sits outside CUDA or Senko does not run on CUDA, whatever device was requested or reported. The check runs right after loading, before the warmup, and leaves no summary on failure. It does not check the device used by every internal Senko operation.
-- **Data Gate**: `scripts/prepare_aishell4.py --verify-only` compares the slices on disk with the digests, durations and pairing in the published manifest. The Colab notebook rebuilds the slices and runs this check in Step 3; Step 4 repeats it against the manifest shipped in the bundle before any group is skipped or run. This data check stays offline, though the model loader can still download weights.
+- **Data Gate**: `scripts/prepare_aishell4.py --verify-only` compares the slices on disk with the digests, durations and pairing in the published manifest. The Colab notebook rebuilds the slices and runs this check in Step 3; Step 4 repeats it against the manifest shipped in the bundle before any group is skipped or run; Step 5 calls `verify_slices()` on the deduplicated completed slices before scoring or packing anything. This data check stays offline, though the model loader can still download weights.
 - **Provenance Separation**: Runtime weights revisions (`model_revisions`, read from `model.config._commit_hash` or resolved locally via `snapshot_download(..., local_files_only=True)` when `model.config._name_or_path` maps to a 40-char Hugging Face cache snapshot, or `null` when unavailable such as behind HTTP APIs) are stored separately from the software `backend` identifier, paired with `audio_sha256`, normalized `effective_config`, `config_sha256`, and verified repo commit / `.bundle_version.json` metadata.

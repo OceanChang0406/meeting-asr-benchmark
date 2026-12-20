@@ -653,24 +653,43 @@ def _rewrite_json(path: Path, change) -> None:
 
 
 def _step5_sandbox(root: Path, *, slices: tuple[str, ...] = ("smoke_45s",)) -> tuple[Path, Path]:
-    """A stand-in for /content that Step 5 needs: the repo's scripts, src and deploy, the GT of the slices, and
-    under p003b one group per (backend, slice) written by the real CLI with stand-in weights (gpu_benchmark.py
-    imports src and deploy as well). Returns (repo, results)."""
+    """A stand-in for /content that Step 5 needs: the repo's scripts, src, deploy, configs, the slices
+    (WAV, GT, and published manifest.json), and under p003b one group per (backend, slice) written by the
+    real CLI with stand-in weights. Returns (repo, results)."""
+    from scripts.prepare_aishell4 import sha256_file
+
     repo = root / "content" / "ASR"
     shutil.copytree(REPO_ROOT / "scripts", repo / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
-    for folder in ("src", "deploy"):
+    shutil.copytree(REPO_ROOT / "deploy", repo / "deploy", ignore=shutil.ignore_patterns("__pycache__"))
+    for folder in ("src", "configs"):
         (repo / folder).symlink_to(REPO_ROOT / folder)
+    data = repo / "data" / "public" / "aishell4"
     results = root / "content" / "p003b"
+    manifest_entries: list[dict] = []
+    seen_slices: set[str] = set()
     for backend, slice_name in BENCHMARK_GROUPS:
         if slice_name not in slices:
             continue
-        inputs = root / "inputs"
-        audio, gt = inputs / f"{slice_name}.wav", inputs / f"{slice_name}_gt.json"
-        _write_silent_wav(audio, seconds=2.0)
-        _write_synthetic_gt(gt, seconds=2.0, audio_filename=audio.name)
-        _write_synthetic_gt(repo / "data" / "public" / "aishell4" / "gt" / gt.name, seconds=2.0, audio_filename=audio.name)
+        audio = data / "audio" / f"{slice_name}.wav"
+        gt = data / "gt" / f"{slice_name}_gt.json"
+        if slice_name not in seen_slices:
+            _write_silent_wav(audio, seconds=2.0)
+            _write_synthetic_gt(gt, seconds=2.0, audio_filename=audio.name)
+            manifest_entries.append(
+                {
+                    "slice_name": slice_name,
+                    "wav_relpath": f"data/public/aishell4/audio/{audio.name}",
+                    "wav_sha256": sha256_file(audio),
+                    "gt_relpath": f"data/public/aishell4/gt/{gt.name}",
+                    "gt_sha256": sha256_file(gt),
+                    "audio_seconds": 2.0,
+                }
+            )
+            seen_slices.add(slice_name)
         out = results / group_name(backend, slice_name) / "summary.json"
         _run_cli(_group_argv(backend, audio, gt, out), _FakeCudaStack(), vram=(None, None), telemetry=_NO_SAMPLES)
+    (data / "manifest.json").parent.mkdir(parents=True, exist_ok=True)
+    (data / "manifest.json").write_text(json.dumps({"slices": manifest_entries}), encoding="utf-8")
     return repo, results
 
 
@@ -1283,21 +1302,56 @@ class TestGroupResultChecks(unittest.TestCase):
     """group_status is what Step 4 skips on and Step 5 scores on; the files here are written by hand."""
 
     backend = "cohere-2b-cuda-senko"
+    valid_sha = "1" * 64
+    valid_cfg = {"backend": "cohere-2b-cuda-senko", "max_chunks_per_batch": 16, "cuda_dtype": "bfloat16"}
+    valid_bundle_sha = "3" * 64
+    valid_commit = "a" * 40
+
+    @property
+    def valid_cfg_sha(self) -> str:
+        from src.eval.provenance import compute_config_sha256
+
+        return compute_config_sha256(self.valid_cfg)
 
     def _group(self, root: Path) -> Path:
         audio = "smoke_45s.wav"
         group = root / group_name(self.backend, "smoke_45s")
         group.mkdir(parents=True)
         runs = [{"run": n, "prediction_file": f"summary.run{n}.json"} for n in MEASURED_RUNS]
-        summary = {"backend": self.backend, "audio": audio, "warm_inference": {"per_run": runs}}
+        summary = {
+            "backend": self.backend,
+            "audio": audio,
+            "warm_inference": {"per_run": runs},
+            "devices": {
+                "asr_parameter_devices": ["cuda:0"],
+                "senko_device_requested": "cuda",
+                "senko_device_used": "cuda",
+                "senko_device_actual": "cuda",
+            },
+            "provenance": {
+                "git_commit": self.valid_commit,
+                "bundle_content_sha256": self.valid_bundle_sha,
+                "bundle_integrity": "verified",
+                "audio_sha256": self.valid_sha,
+                "effective_config": dict(self.valid_cfg),
+                "config_sha256": self.valid_cfg_sha,
+            },
+        }
         (group / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
         for run in runs:
-            prediction = {"backend": self.backend, "audio": audio, "measured_run": run["run"], "text": "你好好世界"}
+            prediction = {
+                "backend": self.backend,
+                "audio": audio,
+                "measured_run": run["run"],
+                "text": "你好好世界",
+                "turns": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "你好好世界"}],
+                "segments": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "你好好世界"}],
+            }
             (group / run["prediction_file"]).write_text(json.dumps(prediction), encoding="utf-8")
         return group
 
-    def status(self, group: Path) -> tuple[str, list[str]]:
-        return group_status(group, backend=self.backend, audio="smoke_45s.wav")
+    def status(self, group: Path, **kwargs) -> tuple[str, list[str]]:
+        return group_status(group, backend=self.backend, audio="smoke_45s.wav", **kwargs)
 
     def test_group_names_map_to_the_backend_and_slice_of_the_notebook(self):
         names = [group_name(backend, slice_name) for backend, slice_name in BENCHMARK_GROUPS]
@@ -1389,10 +1443,686 @@ class TestGroupResultChecks(unittest.TestCase):
                     self.assertEqual(status, "broken")
                     self.assertIn(message, "\n".join(problems))
 
+    def test_p005_03_integrity_checks_reject_fallbacks_bad_shas_and_stripped_predictions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cases = {
+                "senko cpu fallback": (
+                    lambda g: _rewrite_json(
+                        g / "summary.json",
+                        lambda d: {**d, "devices": {**d["devices"], "senko_device_actual": "cpu"}},
+                    ),
+                    {},
+                    "Senko runs on 'cpu'",
+                ),
+                "asr cpu offload": (
+                    lambda g: _rewrite_json(
+                        g / "summary.json",
+                        lambda d: {**d, "devices": {**d["devices"], "asr_parameter_devices": ["cuda:0", "cpu"]}},
+                    ),
+                    {},
+                    "ASR weights are offloaded",
+                ),
+                "missing devices": (
+                    lambda g: _rewrite_json(g / "summary.json", lambda d: {k: v for k, v in d.items() if k != "devices"}),
+                    {},
+                    "summary.json has no devices object",
+                ),
+                "invalid audio sha format": (
+                    lambda g: _rewrite_json(
+                        g / "summary.json",
+                        lambda d: {**d, "provenance": {**d["provenance"], "audio_sha256": "wrong"}},
+                    ),
+                    {},
+                    "invalid provenance.audio_sha256",
+                ),
+                "mismatched expected audio sha": (
+                    lambda g: None,
+                    {"expected_audio_sha256": "9" * 64},
+                    "provenance.audio_sha256=",
+                ),
+                "mismatched expected config sha": (
+                    lambda g: None,
+                    {"expected_config_sha256": "8" * 64},
+                    "provenance.config_sha256=",
+                ),
+                "bundle integrity mismatch": (
+                    lambda g: _rewrite_json(
+                        g / "summary.json",
+                        lambda d: {**d, "provenance": {**d["provenance"], "bundle_integrity": "mismatch"}},
+                    ),
+                    {},
+                    "bundle_integrity reports 'mismatch'",
+                ),
+                "mismatched expected git commit": (
+                    lambda g: None,
+                    {"expected_git_commit": "f" * 40},
+                    "provenance.git_commit=",
+                ),
+                "mismatched expected bundle content sha": (
+                    lambda g: None,
+                    {"expected_bundle_content_sha256": "e" * 64},
+                    "provenance.bundle_content_sha256=",
+                ),
+                "stripped prediction missing text turns segments": (
+                    lambda g: _rewrite_json(
+                        g / "summary.run1.json",
+                        lambda d: {"audio": d["audio"], "backend": d["backend"], "measured_run": d["measured_run"]},
+                    ),
+                    {},
+                    "summary.run1.json is missing string field 'text'",
+                ),
+                "prediction turn with reversed timestamps": (
+                    lambda g: _rewrite_json(
+                        g / "summary.run2.json",
+                        lambda d: {**d, "turns": [{"start": 2.0, "end": 1.0, "speaker": "S0", "text": "a"}]},
+                    ),
+                    {},
+                    "invalid start/end timestamps",
+                ),
+            }
+            for label, (mutate, kwargs, msg) in cases.items():
+                with self.subTest(case=label):
+                    directory = self._group(root / label.replace(" ", "_"))
+                    mutate(directory)
+                    status, problems = self.status(directory, **kwargs)
+                    self.assertEqual(status, "broken")
+                    self.assertIn(msg, "\n".join(problems))
+
+            # Legitimately silent audio prediction passes
+            silent_dir = self._group(root / "silent_ok")
+            for n in MEASURED_RUNS:
+                _rewrite_json(
+                    silent_dir / f"summary.run{n}.json",
+                    lambda d: {**d, "text": "", "turns": [], "segments": []},
+                )
+            self.assertEqual(
+                self.status(
+                    silent_dir,
+                    expected_audio_sha256=self.valid_sha,
+                    expected_config_sha256=self.valid_cfg_sha,
+                    expected_git_commit=self.valid_commit,
+                    expected_bundle_content_sha256=self.valid_bundle_sha,
+                ),
+                ("complete", []),
+            )
+
+    def test_p005_01_cli_fails_fast_on_tampered_bundle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_silent_wav(root / "smoke_45s.wav", seconds=2.0)
+            out = root / "summary.json"
+            argv = [
+                "--backend", "cohere-2b-cuda-senko",
+                "--senko-device", "cuda",
+                "--audio", str(root / "smoke_45s.wav"),
+                "--out", str(out),
+            ]
+            stack = _FakeCudaStack()
+            with (
+                patch(
+                    "scripts.gpu_benchmark.verify_bundle_integrity",
+                    return_value={
+                        "source": "bundle",
+                        "status": "mismatch",
+                        "expected_sha256": "a" * 64,
+                        "actual_sha256": "b" * 64,
+                        "bundle_file_count": 10,
+                    },
+                ),
+                self.assertRaisesRegex(RuntimeError, "Bundle integrity check failed"),
+            ):
+                _run_cli(argv, stack, vram=(None, None), telemetry=_NO_SAMPLES)
+            self.assertEqual(stack.asr_loads, [])
+            self.assertFalse(out.exists())
+
+
+class TestP005GuardStatsAndBatchLimit(unittest.TestCase):
+    """P005-04 guard duration statistics and P005-05 --max-chunks-per-batch CLI/YAML wiring."""
+
+    def test_p005_04_guard_duration_mean_across_measured_runs_and_edge_cases(self):
+        def _make_transcribe(guard_totals: list[float | None]):
+            idx = {"n": 0}
+
+            def fn(processor, model, audio: Path, *, transcript_mode: str, language: str, cohere_guard=None):
+                gt = guard_totals[idx["n"]]
+                idx["n"] += 1
+                res = {
+                    "text": "你好",
+                    "words": [{"text": "你", "start": 0.1, "end": 0.3}, {"text": "好", "start": 0.3, "end": 0.5}],
+                    "asr_seconds": 5.0,
+                    "alignment_fallbacks": [],
+                    "asr_non_punct_chars": 2,
+                }
+                if gt is not None:
+                    res["cohere_guard"] = {
+                        "thresholds": {},
+                        "chunks": {"count": 1, "token_budget_reached": 0, "ctc_fallbacks": 0},
+                        "counts": {"triggered": 1, "adopted": 1, "reverted": 0},
+                        "seconds": {
+                            "rerun_adopted": round(gt - 0.1, 4),
+                            "rerun_discarded": 0.0,
+                            "rerun_total": round(gt - 0.1, 4),
+                            "guard_overhead": 0.1,
+                            "guard_total": gt,
+                        },
+                        "windows": [],
+                    }
+                return res
+
+            return fn
+
+        # 3-run mean excluding warmup (warmup=99.9 must NOT contaminate mean)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_silent_wav(root / "overlap_3m.wav", seconds=2.0)
+            stack = _FakeCudaStack()
+            # warmup=99.9, measured=[3.3343, 3.3571, 3.3251] -> exact mean = 3.338833... -> 3.3388
+            stack.transcribe = _make_transcribe([99.9, 3.3343, 3.3571, 3.3251])  # type: ignore[method-assign]
+            out = root / "guard3" / "summary.json"
+            argv = [
+                "--config", str(REPO_ROOT / "configs/cuda_default.yaml"),
+                "--backend", "cohere-2b-cuda-senko",
+                "--audio", str(root / "overlap_3m.wav"),
+                "--warmup-runs", "1",
+                "--measure-runs", "3",
+                "--cohere-guard",
+                "--out", str(out),
+            ]
+            _run_cli(argv, stack, vram=(None, None), telemetry=_NO_SAMPLES)
+            s = json.loads(out.read_text(encoding="utf-8"))
+            gs = s["warm_inference"]["cohere_guard_seconds"]
+            self.assertAlmostEqual(gs["mean"], 3.3388, places=4)
+            self.assertEqual([r["guard_total_seconds"] for r in s["warm_inference"]["per_run"]], [3.3343, 3.3571, 3.3251])
+            self.assertEqual(s["cohere_guard"]["representative_run"], 3)
+            self.assertEqual(s["cohere_guard"]["measured_runs_count"], 3)
+            self.assertEqual(s["cohere_guard"]["missing_guard_runs"], [])
+            self.assertEqual(s["cohere_guard"]["measured_runs_guard_total_seconds"], gs)
+
+        # Single run (runs=1)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_silent_wav(root / "short_4m.wav", seconds=2.0)
+            stack = _FakeCudaStack()
+            stack.transcribe = _make_transcribe([3.4575])  # type: ignore[method-assign]
+            out = root / "guard1" / "summary.json"
+            argv = [
+                "--config", str(REPO_ROOT / "configs/cuda_default.yaml"),
+                "--backend", "cohere-nano-cuda-senko",
+                "--audio", str(root / "short_4m.wav"),
+                "--warmup-runs", "0",
+                "--measure-runs", "1",
+                "--cohere-guard",
+                "--out", str(out),
+            ]
+            _run_cli(argv, stack, vram=(None, None), telemetry=_NO_SAMPLES)
+            s = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(s["warm_inference"]["cohere_guard_seconds"]["mean"], 3.4575)
+            self.assertEqual(s["cohere_guard"]["measured_runs_count"], 1)
+
+        # Missing guard payload on one run -> None (never zero-filled)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_silent_wav(root / "partial.wav", seconds=2.0)
+            stack = _FakeCudaStack()
+            stack.transcribe = _make_transcribe([3.1, None, 3.3])  # type: ignore[method-assign]
+            out = root / "guard_partial" / "summary.json"
+            argv = [
+                "--config", str(REPO_ROOT / "configs/cuda_default.yaml"),
+                "--backend", "cohere-2b-cuda-senko",
+                "--audio", str(root / "partial.wav"),
+                "--warmup-runs", "0",
+                "--measure-runs", "3",
+                "--cohere-guard",
+                "--out", str(out),
+            ]
+            _run_cli(argv, stack, vram=(None, None), telemetry=_NO_SAMPLES)
+            s = json.loads(out.read_text(encoding="utf-8"))
+            self.assertIsNone(s["warm_inference"]["cohere_guard_seconds"])
+            self.assertEqual(s["cohere_guard"]["missing_guard_runs"], [2])
+            self.assertEqual(s["cohere_guard"]["measured_runs_count"], 2)
+
+        # Guard OFF -> no cohere_guard keys
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_silent_wav(root / "off.wav", seconds=2.0)
+            out = root / "guard_off" / "summary.json"
+            argv = [
+                "--config", str(REPO_ROOT / "configs/cuda_default.yaml"),
+                "--backend", "cohere-2b-cuda-senko",
+                "--audio", str(root / "off.wav"),
+                "--warmup-runs", "0",
+                "--measure-runs", "1",
+                "--out", str(out),
+            ]
+            _run_cli(argv, _FakeCudaStack(), vram=(None, None), telemetry=_NO_SAMPLES)
+            s = json.loads(out.read_text(encoding="utf-8"))
+            self.assertNotIn("cohere_guard", s)
+            self.assertNotIn("cohere_guard_seconds", s["warm_inference"])
+
+    def test_p005_05_max_chunks_per_batch_validation_and_yaml_precedence(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wav = root / "s.wav"
+            _write_silent_wav(wav, seconds=2.0)
+
+            bad_cases = [
+                (["--backend", "cohere-2b-cuda-senko", "--max-chunks-per-batch", "0"], "positive integer"),
+                (["--backend", "cohere-2b-cuda-senko", "--max-chunks-per-batch", "-3"], "positive integer"),
+                (["--backend", "cohere-2b-senko", "--max-chunks-per-batch", "16"], "CUDA Transformers backends"),
+            ]
+            for extra, expected_msg in bad_cases:
+                with (
+                    self.subTest(extra=extra),
+                    self.assertRaises(SystemExit) as ctx,
+                    contextlib.redirect_stderr(io.StringIO()) as err,
+                ):
+                    _run_cli(
+                        [*extra, "--audio", str(wav), "--out", str(root / "x.json")],
+                        _FakeCudaStack(),
+                        vram=(None, None),
+                        telemetry=_NO_SAMPLES,
+                    )
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertIn(expected_msg, err.getvalue())
+
+            # Bad YAML values (bool, float, string) rejected
+            for label, yaml_text in (
+                ("bool", "max_chunks_per_batch: true\n"),
+                ("float", "max_chunks_per_batch: 16.5\n"),
+                ("str", "max_chunks_per_batch: abc\n"),
+            ):
+                cfg = root / f"bad_{label}.yaml"
+                cfg.write_text(yaml_text, encoding="utf-8")
+                with (
+                    self.subTest(yaml=label),
+                    self.assertRaises(SystemExit) as ctx,
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    _run_cli(
+                        ["--config", str(cfg), "--backend", "cohere-2b-cuda-senko", "--audio", str(wav), "--out", str(root / "y.json")],
+                        _FakeCudaStack(),
+                        vram=(None, None),
+                        telemetry=_NO_SAMPLES,
+                    )
+                self.assertEqual(ctx.exception.code, 2)
+
+            # YAML sets 46; CLI overrides to 16
+            cfg = root / "batch.yaml"
+            cfg.write_text("senko_device: cuda\nmax_chunks_per_batch: 46\n", encoding="utf-8")
+            seen: list[int | None] = []
+
+            def capture(proc, model, audio, *, transcript_mode, language, max_chunks_per_batch=None):
+                seen.append(max_chunks_per_batch)
+                return {
+                    "text": "好",
+                    "words": [{"text": "好", "start": 0.1, "end": 0.3}],
+                    "asr_seconds": 0.1,
+                    "alignment_fallbacks": [],
+                    "asr_non_punct_chars": 1,
+                }
+
+            out_yaml = root / "yaml.json"
+            stack1 = _FakeCudaStack()
+            stack1.transcribe = capture  # type: ignore[method-assign]
+            _run_cli(
+                ["--config", str(cfg), "--backend", "cohere-2b-cuda-senko", "--audio", str(wav), "--warmup-runs", "0", "--measure-runs", "1", "--out", str(out_yaml)],
+                stack1,
+                vram=(None, None),
+                telemetry=_NO_SAMPLES,
+            )
+            s_yaml = json.loads(out_yaml.read_text(encoding="utf-8"))
+            self.assertEqual(seen[-1], 46)
+            self.assertEqual(s_yaml["provenance"]["effective_config"]["max_chunks_per_batch"], 46)
+            self.assertEqual(s_yaml["provenance"]["effective_config"]["cuda_dtype"], "bfloat16")
+
+            out_cli = root / "cli.json"
+            stack2 = _FakeCudaStack()
+            stack2.transcribe = capture  # type: ignore[method-assign]
+            _run_cli(
+                ["--config", str(cfg), "--backend", "cohere-2b-cuda-senko", "--audio", str(wav), "--max-chunks-per-batch", "16", "--warmup-runs", "0", "--measure-runs", "1", "--out", str(out_cli)],
+                stack2,
+                vram=(None, None),
+                telemetry=_NO_SAMPLES,
+            )
+            s_cli = json.loads(out_cli.read_text(encoding="utf-8"))
+            self.assertEqual(s_cli["provenance"]["effective_config"]["max_chunks_per_batch"], 16)
+            self.assertNotEqual(s_yaml["provenance"]["config_sha256"], s_cli["provenance"]["config_sha256"])
+
+    def test_p005_05_real_cli_exercises_cuda_micro_batch_sizes_and_offsets(self):
+        from unittest.mock import MagicMock
+
+        from src.asr.cohere_vllm import transcribe_cohere_transformers_cuda
+
+        class _SliceTensor:
+            def __init__(self, rows):
+                self.rows = rows
+                self.shape = (len(rows), len(rows[0])) if rows else (0, 0)
+
+            def __getitem__(self, sl):
+                return _SliceTensor(self.rows[sl])
+
+            def sum(self, dim=-1):
+                vals = [int(r[0]) for r in self.rows]
+                return SimpleNamespace(tolist=lambda: vals)
+
+        class _Batch(dict):
+            def to(self, *args, **kwargs):
+                return self
+
+        scenarios = [
+            # (label, total_chunks, batch_limit, guard_on, expected_batches)
+            ("boundary_16", 16, 16, False, [16]),
+            ("boundary_17", 17, 16, False, [16, 1]),
+            ("medium_46_full", 46, 46, True, [46]),
+            ("medium_46_mb16", 46, 16, True, [16, 16, 14]),
+            ("long_111_mb16_off", 111, 16, False, [16, 16, 16, 16, 16, 16, 15]),
+            ("long_111_mb16_on", 111, 16, True, [16, 16, 16, 16, 16, 16, 15]),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wav = root / "multi.wav"
+            _write_silent_wav(wav, seconds=2.0)
+
+            for label, total_chunks, batch_limit, guard_on, expected_batches in scenarios:
+                with self.subTest(case=label):
+                    recorded_batches: list[int] = []
+                    seq_counter = {"n": 0}
+                    fake_torch = SimpleNamespace(
+                        __version__="0.0.0",
+                        version=SimpleNamespace(cuda=None),
+                        inference_mode=MagicMock(
+                            return_value=MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False)
+                        ),
+                        cuda=SimpleNamespace(is_available=lambda: False),
+                    )
+                    fake_model = SimpleNamespace(
+                        device="cuda:0",
+                        dtype="bfloat16",
+                        config=SimpleNamespace(eos_token_id=2, _commit_hash="c" * 40),
+                        generation_config=SimpleNamespace(max_length=512, max_new_tokens=None),
+                        parameters=lambda: iter([SimpleNamespace(device="cuda:0", dtype="torch.bfloat16")]),
+                    )
+
+                    def fake_apply(audio_input, *, language, transcript_mode):
+                        rows = [[100] for _ in range(total_chunks)]
+                        return _Batch(
+                            {
+                                "input_features": _SliceTensor(rows),
+                                "attention_mask": _SliceTensor(rows),
+                                "decoder_input_ids": _SliceTensor([[1, 2]] * total_chunks),
+                                "audio_chunk_index": [(0, i) for i in range(total_chunks)],
+                            }
+                        )
+
+                    def fake_generate(**kwargs):
+                        rows = kwargs["attention_mask"].shape[0]
+                        recorded_batches.append(rows)
+                        base = seq_counter["n"]
+                        seq_counter["n"] += rows
+                        seqs = [[1, 1, 1000 + base + i, 2] for i in range(rows)]
+                        return SimpleNamespace(sequences=seqs, alignment_logits=seqs)
+
+                    def fake_decode(seqs, **kw):
+                        items = [f"C{s[2] - 1000}" for s in seqs]
+                        if kw.get("audio_chunk_index") is not None:
+                            return ["".join(items)]
+                        return items
+
+                    captured_asr_outs: list[dict] = []
+
+                    def spy_transcribe(*args, **kwargs):
+                        res = transcribe_cohere_transformers_cuda(*args, **kwargs)
+                        captured_asr_outs.append(res)
+                        return res
+
+                    fake_model.generate = fake_generate
+                    fake_processor = SimpleNamespace(
+                        feature_extractor=SimpleNamespace(sampling_rate=16000, hop_length=160),
+                        apply_transcription_request=fake_apply,
+                        decode=fake_decode,
+                        align_word_timestamps=lambda texts, logits, mask, *, language, **kw: [
+                            {"chunks": [{"text": t, "timestamp": (0.1, 0.2)}]} for t in texts
+                        ],
+                    )
+                    out = root / f"{label}.json"
+                    out_pred = root / f"{label}.run1.json"
+                    argv = [
+                        "--config", str(REPO_ROOT / "configs/cuda_default.yaml"),
+                        "--backend", "cohere-2b-cuda-senko",
+                        "--audio", str(wav),
+                        "--max-chunks-per-batch", str(batch_limit),
+                        "--warmup-runs", "0",
+                        "--measure-runs", "1",
+                        "--save-predictions",
+                        "--out", str(out),
+                    ]
+                    if guard_on:
+                        argv.append("--cohere-guard")
+
+                    monitor = type("_Monitor", (_NoTelemetry,), {"result": _NO_SAMPLES})
+                    with (
+                        patch.dict(sys.modules, {"torch": fake_torch}),
+                        patch.object(sys, "argv", ["gpu_benchmark.py", *argv]),
+                        patch("scripts.gpu_benchmark.load_cohere_transformers_cuda", return_value=(fake_processor, fake_model, 0.1)),
+                        patch("scripts.gpu_benchmark.load_senko_diarizer", return_value=(SimpleNamespace(device="cuda"), "cuda", 0.1)),
+                        patch("scripts.gpu_benchmark.transcribe_cohere_transformers_cuda", side_effect=spy_transcribe),
+                        patch("scripts.gpu_benchmark.run_senko_diarization", return_value={"diarization_seconds": 0.05, "selected_turns": [{"start": 0.0, "end": 2.0, "speaker": "S0"}], "senko_version": "0.1.0"}),
+                        patch("scripts.gpu_benchmark.GpuTelemetryMonitor", monitor),
+                        patch("scripts.gpu_benchmark._read_cuda_peak_vram", return_value=(None, None)),
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
+                        gpu_benchmark_main()
+
+                    self.assertEqual(recorded_batches, expected_batches)
+                    summary = json.loads(out.read_text(encoding="utf-8"))
+                    self.assertEqual(summary["provenance"]["effective_config"]["max_chunks_per_batch"], batch_limit)
+                    self.assertEqual(summary["provenance"]["effective_config"]["cuda_dtype"], "bfloat16")
+                    self.assertEqual(summary["provenance"]["observed_model_dtypes"], {"asr_parameter_dtypes": ["torch.bfloat16"]})
+                    pred = json.loads(out_pred.read_text(encoding="utf-8"))
+                    asr_out = captured_asr_outs[-1]
+                    # Chunks stayed in exact order and word timestamp offsets stepped by 1.0s (100 frames * 10ms)
+                    expected_text = "".join(f"C{i}" for i in range(total_chunks))
+                    self.assertEqual(pred["text"], expected_text)
+                    expected_word_count = 1 if (not guard_on and total_chunks <= batch_limit) else total_chunks
+                    self.assertEqual(len(asr_out["words"]), expected_word_count)
+                    self.assertAlmostEqual(asr_out["words"][0]["start"], 0.1, places=3)
+                    if not guard_on and total_chunks > batch_limit:
+                        self.assertAlmostEqual(asr_out["words"][-1]["start"], (total_chunks - 1) * 1.0 + 0.1, places=3)
+                    else:
+                        self.assertGreaterEqual(asr_out["words"][-1]["start"], asr_out["words"][0]["start"])
+
 
 def _code_cell_sources() -> list[str]:
     nb = json.loads((REPO_ROOT / "deploy/cuda/colab_l4_benchmark.ipynb").read_text(encoding="utf-8"))
     return ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+
+
+class TestRound2IntegrityChecks(unittest.TestCase):
+    """End-to-end Round 2 regressions for R1-01, R1-02, and R1-03."""
+
+    def test_r1_01_step5_and_group_status_verify_expected_and_recomputed_config(self):
+        from scripts.gpu_benchmark import expected_config_for_argv
+        from src.eval.provenance import compute_config_sha256
+
+        # Normal real-CLI + fake-model summary must match expected_config_for_argv exactly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            repo, results = _step5_sandbox(root)
+            group = results / group_name("cohere-2b-cuda-senko", "smoke_45s")
+            argv = _group_argv(
+                "cohere-2b-cuda-senko",
+                repo / "data/public/aishell4/audio/smoke_45s.wav",
+                repo / "data/public/aishell4/gt/smoke_45s_gt.json",
+                group / "summary.json",
+            )
+            _, expected_sha = expected_config_for_argv(argv)
+            summary_data = json.loads((group / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary_data["provenance"]["config_sha256"], expected_sha)
+            self.assertEqual(
+                compute_config_sha256(summary_data["provenance"]["effective_config"]),
+                expected_sha,
+            )
+
+        mutations = {
+            "batch_2_rehashed": lambda d: {
+                **d,
+                "provenance": {
+                    **d["provenance"],
+                    "effective_config": {**d["provenance"]["effective_config"], "max_chunks_per_batch": 2},
+                    "config_sha256": compute_config_sha256(
+                        {**d["provenance"]["effective_config"], "max_chunks_per_batch": 2}
+                    ),
+                },
+            },
+            "changed_config_only": lambda d: {
+                **d,
+                "provenance": {
+                    **d["provenance"],
+                    "effective_config": {**d["provenance"]["effective_config"], "max_chunks_per_batch": 2},
+                },
+            },
+            "bad_sha": lambda d: {**d, "provenance": {**d["provenance"], "config_sha256": "a" * 64}},
+            "missing_effective_config": lambda d: {
+                **d,
+                "provenance": {k: v for k, v in d["provenance"].items() if k != "effective_config"},
+            },
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _, results = _step5_sandbox(root)
+                group = results / group_name("cohere-2b-cuda-senko", "smoke_45s")
+                _rewrite_json(group / "summary.json", mutate)
+                before_bytes = (group / "summary.json").read_bytes()
+                proc, downloads = _run_step5(root)
+                self.assertNotEqual(proc.returncode, 0, msg=proc.stdout)
+                self.assertIn(group.name, proc.stderr)
+                self.assertEqual(list(results.rglob("score.json")), [])
+                self.assertFalse((root / "content" / "p003b_results.tar.gz").exists())
+                self.assertEqual(downloads, "")
+                self.assertEqual((group / "summary.json").read_bytes(), before_bytes)
+
+    def test_r1_02_step5_and_group_status_validate_speech_and_segments(self):
+        bad_cases = {
+            "nonempty_text_empty_lists": (
+                lambda d: {**d, "turns": [], "segments": []},
+                "has speech text but no scorable turns",
+            ),
+            "segments_null": (
+                lambda d: {**d, "segments": [None]},
+                "segments[0] is not an object",
+            ),
+            "missing_turns": (
+                lambda d: {k: v for k, v in d.items() if k != "turns"},
+                "missing list field 'turns'",
+            ),
+        }
+        for label, (mutate, msg) in bad_cases.items():
+            with self.subTest(bad=label), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _, results = _step5_sandbox(root)
+                group = results / group_name("cohere-2b-cuda-senko", "smoke_45s")
+                _rewrite_json(group / "summary.run1.json", mutate)
+                proc, downloads = _run_step5(root)
+                self.assertNotEqual(proc.returncode, 0, msg=proc.stdout)
+                self.assertIn(msg, proc.stderr)
+                self.assertEqual(list(results.rglob("score.json")), [])
+                self.assertFalse((root / "content" / "p003b_results.tar.gz").exists())
+                self.assertEqual(downloads, "")
+
+        ok_cases = {
+            "silent_empty": lambda d: {**d, "text": "", "turns": [], "segments": []},
+            "non_speech_tag_only": lambda d: {**d, "text": "[Laughter]", "turns": [], "segments": []},
+            "non_speech_tag_with_turn": lambda d: {
+                **d,
+                "text": "[Laughter]",
+                "turns": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "[Laughter]"}],
+                "segments": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "[Laughter]"}],
+            },
+            "different_punctuation_allowed": lambda d: {**d, "text": "你 好，世 界！"},
+        }
+        for label, mutate in ok_cases.items():
+            with self.subTest(ok=label), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _, results = _step5_sandbox(root)
+                group = results / group_name("cohere-2b-cuda-senko", "smoke_45s")
+                _rewrite_json(group / "summary.run1.json", mutate)
+                proc, downloads = _run_step5(root)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertTrue((root / "content" / "p003b_results.tar.gz").is_file())
+                self.assertTrue(downloads.strip())
+
+    def test_r1_03_step5_revalidates_manifest_and_slices_before_scoring(self):
+        # Single-slice failures: tampered GT text, tampered WAV, missing GT, missing manifest
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            repo, results = _step5_sandbox(root)
+            data = repo / "data" / "public" / "aishell4"
+            gt = data / "gt" / "smoke_45s_gt.json"
+            wav = data / "audio" / "smoke_45s.wav"
+            manifest = data / "manifest.json"
+            orig_gt = gt.read_bytes()
+            orig_wav = wav.read_bytes()
+            orig_manifest = manifest.read_bytes()
+
+            for label, break_fn, msg in (
+                (
+                    "tampered_gt_text",
+                    lambda: _rewrite_json(gt, lambda d: {**d, "turns": [{**d["turns"][0], "text": "被竄改"}, *d["turns"][1:]]}),
+                    "smoke_45s: gt SHA-256 mismatch",
+                ),
+                (
+                    "tampered_wav",
+                    lambda: wav.write_bytes(orig_wav[:-2] + b"\x01\x02"),
+                    "provenance.audio_sha256=",
+                ),
+                ("missing_gt", lambda: gt.unlink(), "smoke_45s: gt file missing"),
+                ("missing_manifest", lambda: manifest.unlink(), "Missing published manifest"),
+            ):
+                with self.subTest(case=label):
+                    gt.write_bytes(orig_gt)
+                    wav.write_bytes(orig_wav)
+                    manifest.write_bytes(orig_manifest)
+                    break_fn()
+                    proc, downloads = _run_step5(root)
+                    self.assertNotEqual(proc.returncode, 0, msg=proc.stdout)
+                    self.assertIn(msg, proc.stderr)
+                    self.assertEqual(list(results.rglob("score.json")), [])
+                    self.assertFalse((root / "content" / "p003b_results.tar.gz").exists())
+                    self.assertEqual(downloads, "")
+
+            # Restore -> passes
+            gt.write_bytes(orig_gt)
+            wav.write_bytes(orig_wav)
+            manifest.write_bytes(orig_manifest)
+            proc, downloads = _run_step5(root)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertTrue((root / "content" / "p003b_results.tar.gz").is_file())
+
+        # Later finished slice tampered while earlier slice is intact -> earlier slice MUST NOT be scored;
+        # after restore, un-run later slice (overlap_3m) must NOT block scoring completed slices.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            repo, results = _step5_sandbox(root, slices=("smoke_45s", "short_4m"))
+            short_gt = repo / "data" / "public" / "aishell4" / "gt" / "short_4m_gt.json"
+            orig_short_gt = short_gt.read_bytes()
+            _rewrite_json(
+                short_gt,
+                lambda d: {**d, "turns": [{**d["turns"][0], "text": "後半被竄改"}, *d["turns"][1:]]},
+            )
+            proc, downloads = _run_step5(root)
+            self.assertNotEqual(proc.returncode, 0, msg=proc.stdout)
+            self.assertIn("short_4m: gt SHA-256 mismatch", proc.stderr)
+            self.assertEqual(list(results.rglob("score.json")), [])
+            self.assertFalse((root / "content" / "p003b_results.tar.gz").exists())
+            self.assertEqual(downloads, "")
+
+            short_gt.write_bytes(orig_short_gt)
+            proc, downloads = _run_step5(root)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(len(list(results.rglob("score.json"))), 4)
+            self.assertTrue((root / "content" / "p003b_results.tar.gz").is_file())
 
 
 if __name__ == "__main__":

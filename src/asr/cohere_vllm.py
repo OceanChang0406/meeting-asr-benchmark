@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from time import perf_counter
@@ -145,12 +146,20 @@ def load_cohere_transformers_cuda(
     return processor, model, perf_counter() - started
 
 
-def extract_transformers_words(raw_timestamps: Any) -> list[dict[str, Any]]:
+def extract_transformers_words(
+    raw_timestamps: Any,
+    *,
+    strict_timestamps: bool = False,
+) -> list[dict[str, Any]]:
     """Normalize Cohere Transformers align_word_timestamps output into [{text, start, end}].
 
     Supports the official Cohere format:
       [{"chunks": [{"text": "...", "timestamp": (start_sec, end_sec)}, ...]}]
     as well as flat [{"text"/"word": ..., "start": ..., "end": ...}] lists.
+
+    When ``strict_timestamps=True``, raw timestamp values (including ``None``, booleans,
+    non-finite numbers, and reversed ``end < start`` pairs) and blank word entries are preserved
+    without clamping or dropping so ``cohere_guard`` can reject invalid rerun halves.
     """
     items: list[dict[str, Any]] = []
     if isinstance(raw_timestamps, dict) and isinstance(raw_timestamps.get("chunks"), list):
@@ -174,6 +183,17 @@ def extract_transformers_words(raw_timestamps: Any) -> list[dict[str, Any]]:
             start, end = ts[0], ts[1]
         else:
             start, end = entry.get("start"), entry.get("end")
+        if strict_timestamps:
+            raw_start: Any = float(start) if isinstance(start, (int, float)) and not isinstance(start, bool) else start
+            raw_end: Any = float(end) if isinstance(end, (int, float)) and not isinstance(end, bool) else end
+            words.append(
+                {
+                    "text": text,
+                    "start": raw_start,
+                    "end": raw_end,
+                }
+            )
+            continue
         if start is None or end is None or not text:
             continue
         start_f = float(start)
@@ -186,6 +206,14 @@ def extract_transformers_words(raw_timestamps: Any) -> list[dict[str, Any]]:
             }
         )
     return words
+
+
+def _offset_strict_timestamp(value: Any, offset: float) -> Any:
+    """Shift finite numeric timestamps by offset while preserving invalid values verbatim."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        fval = float(value)
+        return offset + fval if math.isfinite(fval) else fval
+    return value
 
 
 def _load_cuda_waveform(audio: Path, expected_sr: int) -> Any:
@@ -317,6 +345,7 @@ def _cuda_generate_per_chunk(
     language: str,
     total_duration_seconds: float,
     max_chunks_per_batch: int = DEFAULT_CUDA_CHUNK_BATCH_SIZE,
+    strict_timestamps: bool = False,
 ) -> tuple[str, list[dict[str, Any]], list[ChunkTelemetry] | None, list[dict[str, Any]], float]:
     """Run Cohere Transformers generate + per-chunk word alignment, micro-batching long inputs."""
     import torch
@@ -405,16 +434,30 @@ def _cuda_generate_per_chunk(
         )
         end_sec = max(start_sec, end_sec)
         entry = row_entries[r_idx] if r_idx < len(row_entries) else {"chunks": []}
-        local_words = extract_transformers_words([entry] if isinstance(entry, dict) else entry)
-        global_words = [
-            {
-                "word": w["text"],
-                "text": w["text"],
-                "start": round(start_sec + float(w["start"]), 4),
-                "end": round(start_sec + float(w["end"]), 4),
-            }
-            for w in local_words
-        ]
+        local_words = extract_transformers_words(
+            [entry] if isinstance(entry, dict) else entry,
+            strict_timestamps=strict_timestamps,
+        )
+        if strict_timestamps:
+            global_words = [
+                {
+                    "word": w["text"],
+                    "text": w["text"],
+                    "start": _offset_strict_timestamp(w["start"], start_sec),
+                    "end": _offset_strict_timestamp(w["end"], start_sec),
+                }
+                for w in local_words
+            ]
+        else:
+            global_words = [
+                {
+                    "word": w["text"],
+                    "text": w["text"],
+                    "start": round(start_sec + float(w["start"]), 4),
+                    "end": round(start_sec + float(w["end"]), 4),
+                }
+                for w in local_words
+            ]
         segments.append(
             {
                 "start": start_sec,
@@ -578,6 +621,7 @@ def transcribe_cohere_transformers_cuda(
             language=language,
             total_duration_seconds=half_dur,
             max_chunks_per_batch=batch_size,
+            strict_timestamps=True,
         )
         reset_alignment_fallbacks()
         if h_fallbacks:

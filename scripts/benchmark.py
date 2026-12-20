@@ -122,6 +122,8 @@ def validate_yaml_defaults(
             elif action.type is not None:
                 if isinstance(val, bool) and action.type in (int, float):
                     raise ValueError(f"YAML key {key!r} must be {action.type.__name__}, got bool")
+                if isinstance(val, float) and action.type is int:
+                    raise ValueError(f"YAML key {key!r} must be int, got float")
                 try:
                     val = action.type(val)
                 except (TypeError, ValueError) as exc:

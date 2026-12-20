@@ -504,6 +504,130 @@ class TestCudaP0Fixes(unittest.TestCase):
         self.assertEqual(out["cohere_guard"]["counts"]["adopted"], 0)
         self.assertEqual(out["cohere_guard"]["counts"]["reverted"], 1)
 
+    def test_transcribe_cohere_transformers_cuda_guard_rejects_invalid_rerun_timestamps(self):
+        class _FakeMask:
+            def __init__(self, lengths: list[int]) -> None:
+                self._lengths = lengths
+
+            def sum(self, dim: int = -1):
+                return SimpleNamespace(tolist=lambda: list(self._lengths))
+
+        class _FakeBatch(dict):
+            def to(self, *args, **kwargs):
+                return self
+
+        cases = [
+            ("valid", 0.6, 1, None),
+            ("negative_end", -5.0, 0, "invalid_timestamps"),
+            ("nan_end", float("nan"), 0, "invalid_timestamps"),
+            ("reversed_end", 0.01, 0, "invalid_timestamps"),
+            ("none_end", None, 0, "invalid_words"),
+            ("pos_inf_end", float("inf"), 0, "invalid_timestamps"),
+            ("neg_inf_end", float("-inf"), 0, "invalid_timestamps"),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = Path(tmpdir) / "loop_ts_20s.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * (16000 * 20))
+
+            for label, bad_end, expected_adopted, expected_failure in cases:
+                with self.subTest(case=label):
+                    calls: list[int] = []
+                    fake_torch = SimpleNamespace(
+                        inference_mode=MagicMock(
+                            return_value=MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False)
+                        )
+                    )
+                    fake_model = SimpleNamespace(
+                        device="cuda:0",
+                        dtype="bfloat16",
+                        config=SimpleNamespace(eos_token_id=2),
+                        generation_config=SimpleNamespace(max_length=512, max_new_tokens=None),
+                    )
+
+                    def fake_apply(audio_input, *, language: str, transcript_mode: str):
+                        calls.append(len(audio_input))
+                        length = 2000 if len(calls) == 1 else 1000
+                        return _FakeBatch(
+                            {
+                                "input_features": f"F{len(calls)}",
+                                "attention_mask": _FakeMask([length]),
+                                "decoder_input_ids": SimpleNamespace(shape=(1, 4)),
+                            }
+                        )
+
+                    def fake_generate(**kwargs):
+                        if len(calls) == 1:
+                            return SimpleNamespace(sequences=[[1] * 512], alignment_logits="L1")
+                        return SimpleNamespace(sequences=[[1, 1, 1, 1, 10, 11, 2]], alignment_logits="L2")
+
+                    def fake_decode(seqs, *, skip_special_tokens: bool = True, audio_chunk_index=None):
+                        if len(seqs[0]) == 512:
+                            return ["停好" * 20]
+                        return ["左半乾淨"] if len(calls) == 2 else ["右半乾淨"]
+
+                    def fake_align(texts, logits, mask, *, language: str):
+                        text = texts[0]
+                        if "停好" in text:
+                            return [
+                                {
+                                    "chunks": [
+                                        {"text": "停", "timestamp": (0.2, 0.4)},
+                                        {"text": "好", "timestamp": (0.4, 0.6)},
+                                    ]
+                                }
+                            ]
+                        return [
+                            {
+                                "chunks": [
+                                    {"text": text[:2], "timestamp": (0.2, bad_end)},
+                                    {"text": text[2:], "timestamp": (0.6, 1.0)},
+                                ]
+                            }
+                        ]
+
+                    fake_processor = SimpleNamespace(
+                        feature_extractor=SimpleNamespace(sampling_rate=16000, hop_length=160),
+                        apply_transcription_request=fake_apply,
+                        decode=fake_decode,
+                        align_word_timestamps=fake_align,
+                    )
+                    fake_model.generate = fake_generate
+
+                    with patch.dict(sys.modules, {"torch": fake_torch}):
+                        out = transcribe_cohere_transformers_cuda(
+                            fake_processor,
+                            fake_model,
+                            wav_path,
+                            transcript_mode="clean",
+                            language="zh",
+                            cohere_guard=GuardThresholds(),
+                        )
+
+                    report = out["cohere_guard"]
+                    self.assertEqual(report["counts"]["adopted"], expected_adopted)
+                    if expected_adopted == 1:
+                        self.assertEqual(out["text"], "左半乾淨右半乾淨")
+                        self.assertEqual(report["counts"]["reverted"], 0)
+                        self.assertEqual(
+                            [(w["start"], w["end"]) for w in out["words"]],
+                            [(0.2, 0.6), (0.6, 1.0), (10.2, 10.6), (10.6, 11.0)],
+                        )
+                    else:
+                        self.assertEqual(out["text"], "停好" * 20)
+                        self.assertEqual(report["counts"]["reverted"], 1)
+                        self.assertEqual(
+                            [(w["start"], w["end"]) for w in out["words"]],
+                            [(0.2, 0.4), (0.4, 0.6)],
+                        )
+                        self.assertIn(expected_failure, report["windows"][0]["failures"])
+                        self.assertGreaterEqual(report["seconds"]["rerun_discarded"], 0.0)
+                        self.assertEqual(report["seconds"]["rerun_adopted"], 0.0)
+                        self.assertEqual(report["seconds"]["rerun_discarded"], report["seconds"]["rerun_total"])
+
     def test_transcribe_cohere_transformers_cuda_micro_batches_long_audio_without_guard(self):
         class _SliceTensor:
             def __init__(self, rows):
@@ -1011,11 +1135,46 @@ case " $* " in
       exit 3
     fi
     mkdir -p "$(dirname "$out")"
-    # What the real CLI leaves behind: summary.json and one prediction per measured run, all naming the same run
-    for n in 1 2 3; do
-      printf '{"backend": "%s", "audio": "%s", "measured_run": %d}\n' "$backend" "$(basename "$audio")" "$n" > "$(dirname "$out")/summary.run$n.json"
-    done
-    printf '{"backend": "%s", "audio": "%s", "warm_inference": {"per_run": [{"run": 1, "prediction_file": "summary.run1.json"}, {"run": 2, "prediction_file": "summary.run2.json"}, {"run": 3, "prediction_file": "summary.run3.json"}]}}\n' "$backend" "$(basename "$audio")" > "$out"
+    # What the real CLI leaves behind: summary.json (with CUDA devices, real effective_config & provenance) and one scorable prediction per measured run
+    "${REAL_PY:-python3}" - "$out" "$backend" "$audio" "$@" <<'INNER'
+import hashlib, json, pathlib, sys
+sys.path.insert(0, str(pathlib.Path.cwd()))
+from scripts.gpu_benchmark import expected_config_for_argv
+out = pathlib.Path(sys.argv[1])
+backend = sys.argv[2]
+audio_path = pathlib.Path(sys.argv[3])
+cli_argv = sys.argv[5:]
+eff_cfg, cfg_sha = expected_config_for_argv(cli_argv)
+audio_sha = hashlib.sha256(audio_path.read_bytes()).hexdigest() if audio_path.is_file() else "1" * 64
+runs = []
+for n in (1, 2, 3):
+    pred_name = f"summary.run{n}.json"
+    (out.parent / pred_name).write_text(json.dumps({
+        "backend": backend,
+        "audio": audio_path.name,
+        "measured_run": n,
+        "text": "測試",
+        "turns": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "測試"}],
+        "segments": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00", "text": "測試"}],
+    }))
+    runs.append({"run": n, "prediction_file": pred_name})
+out.write_text(json.dumps({
+    "backend": backend,
+    "audio": audio_path.name,
+    "warm_inference": {"per_run": runs},
+    "devices": {
+        "asr_parameter_devices": ["cuda:0"],
+        "senko_device_requested": "cuda",
+        "senko_device_used": "cuda",
+        "senko_device_actual": "cuda",
+    },
+    "provenance": {
+        "audio_sha256": audio_sha,
+        "effective_config": eff_cfg,
+        "config_sha256": cfg_sha,
+    },
+}))
+INNER
     ;;
   *"/check_env.py "*)
     if [[ "${GATE_FAIL:-0}" == "1" ]]; then echo "simulated gate failure" >&2; exit 1; fi
@@ -1142,7 +1301,7 @@ class TestColabNotebookOfflineFlow(unittest.TestCase):
         lets the stand-in interpreter run the cell's own checks."""
         repo = sandbox / "work"
         shutil.copytree(REPO_ROOT / "scripts", repo / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
-        for folder in ("src", "deploy"):
+        for folder in ("src", "deploy", "configs"):
             (repo / folder).symlink_to(REPO_ROOT / folder)
         data = repo / "data" / "public" / "aishell4"
         entries = [_write_slice(data, name) for name in SLICES]
@@ -1348,6 +1507,83 @@ class TestColabNotebookOfflineFlow(unittest.TestCase):
             self.assertIn("summary.run2.json has measured_run=1, expected 2", proc.stderr)
             self.assertIn(f"move {results / GROUP_DIRS[1]} out of {results}, then re-run this cell.", proc.stderr)
 
+    def test_step4_rejects_r1_01_config_mismatches_and_r1_02_broken_predictions(self):
+        from src.eval.provenance import compute_config_sha256
+
+        cases = {
+            "batch_2_rehashed": (
+                "summary.json",
+                lambda d: {
+                    **d,
+                    "provenance": {
+                        **d["provenance"],
+                        "effective_config": {**d["provenance"]["effective_config"], "max_chunks_per_batch": 2},
+                        "config_sha256": compute_config_sha256({**d["provenance"]["effective_config"], "max_chunks_per_batch": 2}),
+                    },
+                },
+                "expected",
+            ),
+            "changed_config_only": (
+                "summary.json",
+                lambda d: {
+                    **d,
+                    "provenance": {
+                        **d["provenance"],
+                        "effective_config": {**d["provenance"]["effective_config"], "max_chunks_per_batch": 2},
+                    },
+                },
+                "does not match recomputed effective_config SHA-256",
+            ),
+            "bad_sha": (
+                "summary.json",
+                lambda d: {**d, "provenance": {**d["provenance"], "config_sha256": "a" * 64}},
+                "provenance.config_sha256=",
+            ),
+            "missing_effective_config": (
+                "summary.json",
+                lambda d: {**d, "provenance": {k: v for k, v in d["provenance"].items() if k != "effective_config"}},
+                "missing provenance.effective_config object",
+            ),
+            "nonempty_text_empty_lists": (
+                "summary.run1.json",
+                lambda d: {**d, "turns": [], "segments": []},
+                "has speech text but no scorable turns",
+            ),
+            "segments_null": (
+                "summary.run1.json",
+                lambda d: {**d, "segments": [None]},
+                "segments[0] is not an object",
+            ),
+            "missing_turns": (
+                "summary.run1.json",
+                lambda d: {k: v for k, v in d.items() if k != "turns"},
+                "missing list field 'turns'",
+            ),
+        }
+        for label, (target_file, mutate, expected_msg) in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                sandbox = Path(tmpdir)
+                env = self._step4_sandbox(sandbox)
+                results = sandbox / "content" / "p003b"
+                proc, _ = self._run_bash_cell("# Step 4", sandbox, **env)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                (results / "continue_after_smoke_45s").touch()
+
+                broken_group = results / GROUP_DIRS[1]
+                target = broken_group / target_file
+                before_bytes = json.dumps(mutate(json.loads(target.read_text(encoding="utf-8"))))
+                target.write_text(before_bytes, encoding="utf-8")
+                intact = {path: path.read_bytes() for path in (results / GROUP_DIRS[0]).iterdir()}
+
+                proc, calls = self._run_bash_cell("# Step 4", sandbox, **env)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(self._groups_run(calls), [])
+                self.assertEqual(proc.stdout.count("already finished, skipping"), 1)
+                self.assertIn(f"{GROUP_DIRS[1]} was not run: its result is incomplete or inconsistent", proc.stderr)
+                self.assertIn(expected_msg, proc.stderr)
+                self.assertEqual({path: path.read_bytes() for path in (results / GROUP_DIRS[0]).iterdir()}, intact)
+                self.assertEqual(target.read_text(encoding="utf-8"), before_bytes)
+
     def test_step3_gates_then_downloads_then_verifies_against_the_published_manifest(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             sandbox = Path(tmpdir)
@@ -1421,8 +1657,8 @@ class TestColabNotebookOfflineFlow(unittest.TestCase):
         self.assertIn("--slices smoke_45s short_4m overlap_3m", step3.replace("\\\n  ", " "))
         self.assertIn("--slices smoke_45s short_4m overlap_3m", step4.replace("\\\n  ", " "))
         # One check for both cells: Step 4 asks for it through stdin, Step 5 imports it
-        self.assertIn("from scripts.gpu_benchmark import group_status", step4)
-        self.assertIn("from scripts.gpu_benchmark import group_spec, group_status", step5)
+        self.assertIn("from scripts.gpu_benchmark import expected_config_for_argv, group_status", step4)
+        self.assertIn("from scripts.gpu_benchmark import expected_config_for_argv, group_spec, group_status", step5)
         self.assertIn('--gt "$data/gt/${slice}_gt.json"', step4)
         self.assertIn('_gt.json"', step5)
         for name in ("env_check.json", "pip_freeze.txt", "manifest_published.json", "manifest_regenerated.json"):
@@ -1430,15 +1666,22 @@ class TestColabNotebookOfflineFlow(unittest.TestCase):
 
 
 STEP1_RUNNER = '''import io, pathlib, sys, tarfile, types
+prov_src = pathlib.Path(sys.argv[2]).read_bytes()
 fake = types.ModuleType("google.colab")
 fake.files = fake
 def upload():
     data = b'{"git_commit": "' + b"c" * 40 + b'", "git_dirty": false}'
     with tarfile.open("uploaded.tar.gz", "w:gz") as tf:
-        for name in ("ASR/scripts/gpu_benchmark.py", "ASR/.bundle_version.json"):
+        for name, content in (
+            ("ASR/scripts/gpu_benchmark.py", data),
+            ("ASR/.bundle_version.json", data),
+            ("ASR/src/__init__.py", b""),
+            ("ASR/src/eval/__init__.py", b""),
+            ("ASR/src/eval/provenance.py", prov_src),
+        ):
             info = tarfile.TarInfo(name)
-            info.size = len(data)
-            tf.addfile(info, io.BytesIO(data))
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
     return {"uploaded.tar.gz": b""}
 fake.upload = upload
 pkg = types.ModuleType("google")
@@ -1450,19 +1693,26 @@ exec(compile(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), "cell", "exe
 
 
 def _make_bundle(path: Path) -> str:
-    """A real tarball holding the two files Step 1 looks for; returns its SHA-256."""
+    """A real tarball holding the files Step 1 checks; returns its SHA-256."""
     path.parent.mkdir(parents=True, exist_ok=True)
     data = b'{"git_commit": "' + b"c" * 40 + b'", "git_dirty": false}'
+    prov_src = (REPO_ROOT / "src" / "eval" / "provenance.py").read_bytes()
     with tarfile.open(path, "w:gz") as tf:
-        for name in ("ASR/scripts/gpu_benchmark.py", "ASR/.bundle_version.json"):
+        for name, content in (
+            ("ASR/scripts/gpu_benchmark.py", data),
+            ("ASR/.bundle_version.json", data),
+            ("ASR/src/__init__.py", b""),
+            ("ASR/src/eval/__init__.py", b""),
+            ("ASR/src/eval/provenance.py", prov_src),
+        ):
             info = tarfile.TarInfo(name)
-            info.size = len(data)
-            tf.addfile(info, io.BytesIO(data))
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 class TestColabNotebookStep1Offline(unittest.TestCase):
-    """Runs the Step 1 cell with a fake google.colab against a real two-file bundle."""
+    """Runs the Step 1 cell with a fake google.colab against a real minimal bundle."""
 
     def _run(self, sandbox: Path, *, env: dict[str, str]) -> subprocess.CompletedProcess:
         content = sandbox / "content"
@@ -1473,7 +1723,7 @@ class TestColabNotebookStep1Offline(unittest.TestCase):
         runner.write_text(STEP1_RUNNER, encoding="utf-8")
         clean_env = {k: v for k, v in os.environ.items() if k not in {"ASR_REPO_URL", "ASR_BUNDLE_SHA256"}}
         return subprocess.run(
-            [sys.executable, str(runner), str(cell)],
+            [sys.executable, str(runner), str(cell), str(REPO_ROOT / "src" / "eval" / "provenance.py")],
             cwd=str(sandbox),
             env={**clean_env, **env},
             capture_output=True,
