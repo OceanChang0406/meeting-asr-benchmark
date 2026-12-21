@@ -22,6 +22,28 @@ from src.pipeline.hybrid import run_hybrid_cohere_vibevoice
 
 
 class TestRefactorIsolationAndConfig(unittest.TestCase):
+    def test_yaml_lists_flags_and_nulls(self):
+        import argparse
+        from scripts.benchmark import validate_yaml_defaults
+
+        from scripts.gpu_benchmark import build_gpu_benchmark_parser
+
+        gpu = build_gpu_benchmark_parser({"concurrency": [1, 4]})
+        self.assertEqual(gpu.get_default("concurrency"), [1, 4])
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--levels", type=int, nargs="+", choices=[1, 4])
+        parser.add_argument("--concurrency", type=int, nargs="*", default=[])
+        parser.add_argument("--enable", action="store_true")
+        parser.add_argument("--disable", action="store_false")
+        parser.add_argument("--price", type=float)
+        valid = dict(levels=[1, 4], concurrency=[], enable=True, disable=False, price=None)
+        self.assertEqual(validate_yaml_defaults(parser, valid), valid)
+        for invalid in (dict(levels=[]), dict(levels=[4, 2]), dict(levels=[True]),
+                        dict(concurrency=[1, None]), dict(concurrency=4), dict(enable="false"),
+                        dict(disable=1), dict(enable=None), dict(concurrency=None)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_yaml_defaults(parser, invalid)
+
     def test_importing_pipeline_and_cli_does_not_import_mlx(self):
         repo_root = Path(__file__).resolve().parent.parent
         code = (

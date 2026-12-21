@@ -76,7 +76,7 @@ ASR/
 │   ├── prepare_aishell4.py         # Reproducible AISHELL-4 downloader & slicer
 │   ├── build_gt_reviewer.py        # Standalone HTML audio review & Ground Truth exporter
 │   └── score.py                    # CER / cpCER / interval-intersection DER scorer
-└── tests/                          # 222 offline unit & mock tests across 9 modules
+└── tests/                          # 239 offline unit & mock tests across 9 modules
 ```
 
 ---
@@ -86,8 +86,9 @@ ASR/
 ### 1. Hardware & Software Prerequisites
 - **Toolchain**: Python `>=3.12,<3.13` and `uv`.
 - **Apple Silicon M4**: macOS `arm64` (`uv sync`).
-- **Linux / NVIDIA CUDA**: `uv sync --extra cuda --no-dev` plus Hugging Face `transformers` main branch and `senko[nvidia]` (see [`deploy/cuda/README.md`](./deploy/cuda/README.md)); live GPU execution requires NVIDIA CUDA drivers and network access for model downloads.
+- **Linux / NVIDIA CUDA**: `uv sync --extra cuda --no-dev` plus Hugging Face `transformers` main branch and `senko` (see [`deploy/cuda/README.md`](./deploy/cuda/README.md)); live GPU execution requires NVIDIA CUDA drivers and network access for model downloads.
 - **Audio & Cache**: Inputs must be `16 kHz` mono `16-bit PCM WAV`. Offline cache mode (`HF_HUB_OFFLINE=1`) is enforced by default; pass `--allow-online` on first model download, and `hf auth login` for gated `pyannote/speaker-diarization-community-1`. Copy `.env.example` to `.env` if customizing `HF_HOME`.
+- With `--config configs/cuda_default.yaml`, `allow_online: true` overrides the CLI offline default and clears `HF_HUB_OFFLINE=1`. Pass `--no-allow-online` to enforce offline operation.
 
 ### 2. Run All Offline Unit Tests (No Private Data, GPU, or Model Downloads Required)
 
@@ -98,7 +99,7 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-Expected: **222 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
+Expected: **239 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
 
 ### 3. Reproduce Public `AISHELL-4` Pipeline & Check Environment
 

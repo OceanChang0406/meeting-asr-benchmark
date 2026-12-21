@@ -14,7 +14,7 @@ The original code is licensed under the [Apache License 2.0](./LICENSE). This gr
 |---|---|---|---|
 | `huggingface-hub` | `==2.7.0` | `Apache-2.0` *(verified in local package metadata)* | [github.com/huggingface/huggingface_hub](https://github.com/huggingface/huggingface_hub) |
 | `mlx-audio` *(macOS arm64)* | `==0.6.10` | `MIT` *(verified in local package metadata)* | [github.com/Blaizzy/mlx-audio](https://github.com/Blaizzy/mlx-audio) |
-| `senko` *(macOS; Linux `[nvidia]` optional)* | `==0.2.2` (macOS) / `@main` (`[nvidia]`) | `MIT` *(verified in local `0.2.2` metadata; verify `@main` upstream commit)* | [github.com/narcotic-sh/senko](https://github.com/narcotic-sh/senko) |
+| `senko` *(macOS; Linux `[nvidia]` optional)* | `==0.2.2` (macOS) / `@main` (base package in Docker, `[nvidia]` in Colab recipe) | `MIT` *(verified in local `0.2.2` metadata; verify `@main` upstream commit)* | [github.com/narcotic-sh/senko](https://github.com/narcotic-sh/senko) |
 | `pyannote-audio` | `>=4.0` (locked `4.2.0`) | `MIT` *(verified in local `4.2.0` metadata)* | [github.com/pyannote/pyannote-audio](https://github.com/pyannote/pyannote-audio) |
 | `numpy` | `>=1.26` (locked `2.5.5`) | `BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0` *(verified in local `2.5.5` metadata)* | [github.com/numpy/numpy](https://github.com/numpy/numpy) |
 | `pyyaml` | `>=6.0` (locked `6.0.4`) | `MIT` *(verified in local `6.0.4` metadata)* | [github.com/yaml/pyyaml](https://github.com/yaml/pyyaml) |
@@ -37,12 +37,12 @@ Users must review and accept upstream terms before pulling container images or d
 | `mlx-community/cohere-transcribe-2.0-6bit` | `5084d9c8cb806833dbd92568fb333dfb12a4c49a` | Derived from `Apache-2.0` upstream; **verify derivative repo card** | [huggingface.co/mlx-community/cohere-transcribe-2.0-6bit](https://huggingface.co/mlx-community/cohere-transcribe-2.0-6bit) |
 | `mlx-community/cohere-transcribe-2.0-nano-6bit` | `bcfe9cf6e6e81ee292267957db51aca8709ed5f6` | Derived from `Apache-2.0` upstream; **verify derivative repo card** | [huggingface.co/mlx-community/cohere-transcribe-2.0-nano-6bit](https://huggingface.co/mlx-community/cohere-transcribe-2.0-nano-6bit) |
 | `pyannote/speaker-diarization-community-1` | Hugging Face Hub default / community-1 | **Gated model** (`CC-BY-4.0` / upstream terms; requires `hf auth login` & manual approval) | [huggingface.co/pyannote/speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1) |
-| `CohereLabs/cohere-transcribe-2.0` | CUDA Transformers target | `Apache-2.0` *(unverified live fetch; check HF model card)* | [huggingface.co/CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) |
-| `CohereLabs/cohere-transcribe-2.0-nano` | CUDA Transformers target | `Apache-2.0` *(unverified live fetch; check HF model card)* | [huggingface.co/CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) |
+| `CohereLabs/cohere-transcribe-2.0` | CUDA Transformers (P-006B L4) | `Apache-2.0` *(verify the applicable model card and license before use)* | [huggingface.co/CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) |
+| `CohereLabs/cohere-transcribe-2.0-nano` | CUDA Transformers (P-006B L4) | `Apache-2.0` *(verify the applicable model card and license before use)* | [huggingface.co/CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) |
 | `CohereLabs/cohere-transcribe-2.0-vllm` | vLLM server target | `Apache-2.0` *(unverified live fetch; check HF model card)* | [huggingface.co/CohereLabs/cohere-transcribe-2.0-vllm](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-vllm) |
 | `microsoft/VibeVoice-ASR-HF` *(planned P2)* | `transformers>=5.3.0` target | `MIT` *(unverified live fetch; check HF model card)* | [huggingface.co/microsoft/VibeVoice-ASR-HF](https://huggingface.co/microsoft/VibeVoice-ASR-HF) |
 | `vllm/vllm-openai:cohere-asr-v2` | Docker container target | `Apache-2.0` (vLLM project; base OS packages under their respective licenses; unverified image digest) | [github.com/vllm-project/vllm](https://github.com/vllm-project/vllm) |
-| NVIDIA CUDA Base Images (`12.4.1-runtime-ubuntu22.04` / `12.8.0-devel-ubuntu22.04`) | Dockerfile defaults | Subject to NVIDIA CUDA EULA & Ubuntu OS licenses | [catalog.ngc.nvidia.com](https://catalog.ngc.nvidia.com/) |
+| NVIDIA CUDA Base Images (`13.2.0-runtime-ubuntu24.04` / `13.2.0-devel-ubuntu24.04`) | Dockerfile defaults | Subject to NVIDIA CUDA EULA & Ubuntu OS licenses | [catalog.ngc.nvidia.com](https://catalog.ngc.nvidia.com/) |
 
 ---
 

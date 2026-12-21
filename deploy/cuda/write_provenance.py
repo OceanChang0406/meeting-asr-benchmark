@@ -7,7 +7,10 @@ import json
 import sys
 from pathlib import Path
 
-BUNDLE_VERSION_FILE = ".bundle_version.json"
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from src.eval.provenance import BUNDLE_VERSION_FILE, compute_bundle_content_sha256
 
 
 def write_container_provenance(
@@ -40,7 +43,10 @@ def write_container_provenance(
     else:
         raise ValueError(f"Invalid git_dirty value {git_dirty!r}; expected 'true', 'false', or empty")
 
+    digest, count = compute_bundle_content_sha256(app_root)
     payload = {
+        "bundle_content_sha256": digest,
+        "bundle_file_count": count,
         "git_commit": commit,
         "git_dirty": dirty_val,
         "source": "docker_build_arg",

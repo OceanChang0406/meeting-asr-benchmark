@@ -136,37 +136,44 @@ def compute_cer(ref_text: str, hyp_text: str) -> dict[str, Any]:
     }
 
 
-def _group_normalized_text_by_speaker(turns: list[dict[str, Any]]) -> dict[str, str]:
+def _group_normalized_text_by_speaker(
+    turns: list[dict[str, Any]],
+) -> tuple[dict[str, str], int]:
+    unassigned_chars = 0
     sorted_turns = sorted(turns, key=lambda t: (float(t["start"]), float(t["end"])))
     grouped: dict[str, list[str]] = {}
     for t in sorted_turns:
         spk = t.get("speaker")
+        text = str(t.get("text", "")).strip()
         if spk is None:
+            if not is_non_speech_event(text):
+                unassigned_chars += len(normalize_eval_text(text))
             continue
-        norm = normalize_eval_text(str(t.get("text", "")))
+        norm = normalize_eval_text(text)
         if not norm:
             continue
         grouped.setdefault(str(spk), []).append(norm)
-    return {spk: "".join(chunks) for spk, chunks in grouped.items()}
+    return {spk: "".join(chunks) for spk, chunks in grouped.items()}, unassigned_chars
 
 
 def compute_cpcer(ref_turns: list[dict[str, Any]], hyp_turns: list[dict[str, Any]]) -> dict[str, Any]:
     """Compute concatenated minimum-permutation Character Error Rate (cpCER)."""
-    ref_by_spk = _group_normalized_text_by_speaker(ref_turns)
-    hyp_by_spk = _group_normalized_text_by_speaker(hyp_turns)
+    ref_by_spk, _ = _group_normalized_text_by_speaker(ref_turns)
+    # Unassigned speech incurs insertions and cannot match a reference speaker.
+    hyp_by_spk, unassigned_chars = _group_normalized_text_by_speaker(hyp_turns)
 
     ref_spks = sorted(ref_by_spk.keys())
     hyp_spks = sorted(hyp_by_spk.keys())
     total_ref_chars = sum(len(v) for v in ref_by_spk.values())
-    total_hyp_chars = sum(len(v) for v in hyp_by_spk.values())
+    total_hyp_chars = unassigned_chars + sum(len(v) for v in hyp_by_spk.values())
 
     n = max(len(ref_spks), len(hyp_spks))
     if n == 0:
         return {
-            "cpcer": 0.0,
-            "edits": 0,
+            "cpcer": 1.0 if unassigned_chars else 0.0,
+            "edits": unassigned_chars,
             "ref_chars": 0,
-            "hyp_chars": 0,
+            "hyp_chars": total_hyp_chars,
             "speaker_mapping": {},
             "ref_speakers": [],
             "hyp_speakers": [],
@@ -180,7 +187,7 @@ def compute_cpcer(ref_turns: list[dict[str, Any]], hyp_turns: list[dict[str, Any
             cost_matrix[i, j] = levenshtein_counts(r_txt, h_txt)["edits"]
 
     row_ind, col_ind = linear_sum_assignment(cost_matrix)
-    total_edits = int(cost_matrix[row_ind, col_ind].sum())
+    total_edits = unassigned_chars + int(cost_matrix[row_ind, col_ind].sum())
     mapping: dict[str, str] = {}
     for r, c in zip(row_ind, col_ind):
         if r < len(ref_spks) and c < len(hyp_spks):

@@ -214,6 +214,14 @@ class TestGuardThresholds(unittest.TestCase):
 
 
 class TestDecodeObserver(unittest.TestCase):
+    def test_instance_decode_restored_on_exception(self):
+        model = self._Model([], [])
+        original = model.decode
+        model.decode = original
+        with self.assertRaises(RuntimeError), DecodeObserver(model):
+            raise RuntimeError("interrupted")
+        self.assertIs(model.decode, original)
+
     class _Model:
         def __init__(self, steps, chunk_sizes):
             self.config = SimpleNamespace(eos_token_id=3)
@@ -980,9 +988,10 @@ class TestGuardCliConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_args(["cohere-2b-senko", "in.wav", "out.json", "--config", str(self._yaml("cohere_guard_max_same_char: many"))])
 
-    @staticmethod
-    def _yaml(body: str) -> Path:
-        path = Path(tempfile.mkdtemp()) / "cfg.yaml"
+    def _yaml(self, body: str) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "cfg.yaml"
         path.write_text(body, encoding="utf-8")
         return path
 

@@ -43,6 +43,40 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class TestGpuBenchmarkAndCudaEnv(unittest.TestCase):
+    def test_vibevoice_raw_speech_requires_scorable_segments(self):
+        from scripts.gpu_benchmark import _prediction_structure_problems
+
+        pred = dict(backend="vibevoice", raw_output="你好世界", segments=[])
+        self.assertTrue(_prediction_structure_problems("sample", pred))
+        self.assertFalse(_prediction_structure_problems("sample", dict(pred, raw_output="")))
+
+    def test_segments_only_vibevoice_and_null_transformers_word(self):
+        from scripts.gpu_benchmark import _prediction_structure_problems
+        from src.asr.cohere_vllm import extract_transformers_words
+
+        segment = dict(start=0, end=1, text="甲", speaker=None)
+        pred = dict(backend="vibevoice", segments=[segment])
+        self.assertEqual(_prediction_structure_problems("sample", pred), [])
+        self.assertTrue(_prediction_structure_problems("sample", dict(pred, segments=[None])))
+        self.assertTrue(_prediction_structure_problems("sample", dict(pred, backend="cohere-2b-senko")))
+        words = extract_transformers_words([dict(segment, text=None)], strict_timestamps=True)
+        self.assertEqual(words, [{"text": "", "start": 0.0, "end": 1.0}])
+
+    def test_telemetry_snapshot_excludes_late_sample(self):
+        from scripts.gpu_benchmark import GpuTelemetryMonitor
+
+        monitor = GpuTelemetryMonitor()
+
+        class LateSample(dict):
+            def __getitem__(self, key):
+                if key == "gpu_utilization_pct":
+                    monitor._samples.append(dict(gpu_utilization_pct=80, memory_used_bytes=999))
+                return super().__getitem__(key)
+
+        monitor._samples.append(LateSample(gpu_utilization_pct=10, memory_used_bytes=20))
+        result = monitor.stop()
+        self.assertEqual((result["sample_count"], result["vram_used_max_bytes"]), (1, 20))
+
     def test_percentiles_and_latency_summary(self):
         vals = [1.0, 2.0, 3.0, 4.0, 5.0]
         self.assertAlmostEqual(compute_percentile(vals, 50.0), 3.0, places=3)
@@ -341,8 +375,8 @@ class TestGpuBenchmarkAndCudaEnv(unittest.TestCase):
             res_dir = Path(tmpdir) / "out"
             hf_dir = Path(tmpdir) / "hf"
             proc = subprocess.run(
-                ["bash", "deploy/cuda/run_gputw_benchmark.sh", str(res_dir), "echo", "benchmark-ok"],
-                cwd=str(REPO_ROOT),
+                ["bash", str(REPO_ROOT / "deploy/cuda/run_gputw_benchmark.sh"), str(res_dir), "echo", "benchmark-ok"],
+                cwd="/tmp",
                 env={
                     "PATH": "/usr/bin:/bin:/usr/local/bin",
                     "PYTHON_BIN": sys.executable,
@@ -366,13 +400,15 @@ class TestGpuBenchmarkAndCudaEnv(unittest.TestCase):
 
             # Default REQUIRE_CUDA=1 stops before executing command on non-CUDA hosts while preserving diagnostics
             req_dir = Path(tmpdir) / "req_cuda_out"
+            hf_req_fail = Path(tmpdir) / "hf_req_fail"
             req_proc = subprocess.run(
                 ["bash", "deploy/cuda/run_gputw_benchmark.sh", str(req_dir), "echo", "should-not-run"],
                 cwd=str(REPO_ROOT),
                 env={
                     "PATH": "/usr/bin:/bin:/usr/local/bin",
                     "PYTHON_BIN": sys.executable,
-                    "HF_HOME": str(hf_dir),
+                    "CUDA_VISIBLE_DEVICES": "",
+                    "HF_HOME": str(hf_req_fail),
                     "AUTO_SHUTDOWN": "1",
                     "DRY_RUN_SHUTDOWN": "1",
                 },
@@ -381,6 +417,7 @@ class TestGpuBenchmarkAndCudaEnv(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(req_proc.returncode, 0)
+            self.assertFalse(hf_req_fail.exists())
             req_status = json.loads((req_dir / "run_status.json").read_text(encoding="utf-8"))
             self.assertNotEqual(req_status["exit_code"], 0)
             req_env = json.loads((req_dir / "env_check.json").read_text(encoding="utf-8"))
@@ -429,6 +466,7 @@ class TestGpuBenchmarkAndCudaEnv(unittest.TestCase):
                 env={
                     "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/local/bin",
                     "PYTHON_BIN": sys.executable,
+                    "CUDA_VISIBLE_DEVICES": "",
                     "HF_HOME": str(hf_dir),
                     "VLLM_ENV_CHECK_OUT": str(env_out),
                 },
@@ -1060,6 +1098,9 @@ class TestL4PreflightOfflineRuns(unittest.TestCase):
             self.assertEqual((resources["peak_vram_bytes"], resources["peak_vram_source"]), (111, "nvidia_smi_telemetry_max"))
             self.assertEqual(resources["gpu_telemetry"]["sample_count"], 7)
 
+            self._run_gpu_benchmark(argv, _FakeCudaStack(), vram=(0, "torch_max_memory_allocated"), telemetry=telemetry)
+            resources = json.loads(out.read_text())["resources"]
+            self.assertEqual((resources["peak_vram_bytes"], resources["peak_vram_source"]), (111, "nvidia_smi_telemetry_max"))
             out.unlink()
             self._run_gpu_benchmark(argv, _FakeCudaStack(), vram=(None, None), telemetry=_NO_SAMPLES)
             resources = json.loads(out.read_text(encoding="utf-8"))["resources"]
@@ -2706,6 +2747,22 @@ else:
             self.assertEqual(list(out_dir.iterdir()), [])
             self.assertFalse(calls_log.exists())
 
+            # A valid fingerprint must block a later content change before spawning the CLI.
+            from src.eval.provenance import compute_bundle_content_sha256
+            readme = sim / "README.md"
+            readme.write_text("initial")
+            digest, count = compute_bundle_content_sha256(sim)
+            self.assertTrue(digest)
+            meta = sim / ".bundle_version.json"
+            meta.write_text(json.dumps(dict(bundle_content_sha256=digest, bundle_file_count=count)))
+            readme.write_text("changed")
+            blocked = run_bash("run_p006c_level probe smoke_45s asr-only 1 2 12.0")
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("bundle_integrity mismatch", blocked.stderr)
+            self.assertFalse(calls_log.exists())
+            meta.unlink()
+            readme.unlink()
+
             # 1) Full B (3 runs) and C single (1 run) lifecycle with REAL scripts/score.py
             for label, cmd, gdir, n_runs in (
                 (
@@ -3045,6 +3102,8 @@ else:
             for label, actual_dev, expect_ok in (
                 ("cuda", "cuda", True),
                 ("cpu_mismatch", "cpu", False),
+                ("auto_cuda", "cuda", True),
+                ("auto_fallback", "cpu", False),
                 ("unreadable_none", None, False),
             ):
                 with self.subTest(case=label):
@@ -3060,6 +3119,8 @@ else:
                         "--measure-runs", "1",
                         "--out", str(sf),
                     ]
+                    if label.startswith("auto_"):
+                        argv[argv.index("--senko-device") + 1] = "auto"
                     _, cfg_sha = expected_config_for_argv(argv)
                     mock_diar = SimpleNamespace(device=actual_dev)
                     ctx = (

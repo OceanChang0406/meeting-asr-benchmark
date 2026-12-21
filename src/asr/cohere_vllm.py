@@ -205,7 +205,8 @@ def extract_transformers_words(
     for entry in items:
         if not isinstance(entry, dict):
             continue
-        text = str(entry.get("text") if "text" in entry else entry.get("word", ""))
+        raw_text = entry.get("text", entry.get("word", ""))
+        text = "" if raw_text is None else str(raw_text)
         ts = entry.get("timestamp")
         if isinstance(ts, (tuple, list)) and len(ts) == 2:
             start, end = ts[0], ts[1]

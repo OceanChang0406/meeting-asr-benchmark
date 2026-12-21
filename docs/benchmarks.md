@@ -8,6 +8,7 @@ On the 25-minute meeting on M4, 2B made 297 fewer character edits than Nano, at 
 
 - Apple M4, 32 GB unified memory. Each row represents one process and one run. Setup is reported separately. Process time excludes setup and scoring. RTF is processing seconds divided by audio seconds. Peak RSS measures process memory.
 - CER counts character edits relative to reference characters. cpCER groups text by speaker and minimizes edits over speaker assignments. DER measures missed speech, false alarms and speaker confusion relative to reference speech time. Both a ±0.25 s boundary collar and strict scoring without a collar are shown. Lower is better for all four error rates.
+- In the current `scripts/score.py`, `compute_cpcer` counts each normalized character of unassigned speech (`speaker=None`, excluding non-speech events) as a mandatory insertion and excludes it from speaker matching. The M4, P-003B, P-004 and P-006B tables retain their original cpCER scores from the previous scorer, so compare new scores directly only when both runs have no unassigned speech (`unassigned_words == 0` or `unassigned_speech_segments == 0`, as applicable) or after rescoring the original prediction JSON with the current scorer.
 - The 45 s, 4 min and 25 min inputs start at the same point in one meeting. The high-overlap clip comes from a second meeting. Results share source audio and should not be averaged as independent trials.
 
 ## Natural meeting slices
@@ -222,7 +223,7 @@ W/M counts warmups and measurements. Load is `model_load_seconds` once per group
 
 | Target / Suite | Verified | Not Yet Executed |
 |---|---|---|
-| Full offline unit & mock suite (`222` tests) | **222/222 Pass** (repo root & `/tmp`) | — |
+| Full offline unit & mock suite (`239` tests) | **239/239 Pass** (repo root & `/tmp`) | — |
 | Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** + **L4 `overlap_3m`, `short_4m`, `medium_25m`, `long_60m_synthetic`** | — |
 | `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; the L4 rebuild reproduced the published manifest for all five slices | — |
 | CUDA Transformers (`cohere-*-cuda-senko`) on **NVIDIA L4** | **5 AISHELL-4 slices verified on live L4** (`18` unguarded runs across 3 short slices + `--cohere-guard` & `micro-batch 16` runs through `60m`) plus [10 P-006B groups](#p-006b-l4-regression) | Multi-run warm stats on `60m`; GPUTW RTX 3090 / RTX 5090 hardware runs |

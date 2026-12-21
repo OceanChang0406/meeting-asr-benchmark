@@ -84,7 +84,7 @@ def align_words_to_turns(
     aligned: list[dict[str, Any]] = []
     for w in words:
         start = float(w["start"])
-        end = float(w["end"])
+        end = max(start, float(w["end"]))
         speaker = _nearest_speaker(start, end, diarization_turns, nearest_tolerance)
         aligned.append(
             {
@@ -154,7 +154,7 @@ def align_words_to_turns(
         elif item["speaker"] == cur_spk and (
             turn_pause_split <= 0.0 or (item["start"] - cur_end) < turn_pause_split
         ):
-            cur_end = item["end"]
+            cur_end = max(cur_end, item["end"])
             cur_tokens.append(item["text"])
         else:
             joined = _join_tokens(cur_tokens)

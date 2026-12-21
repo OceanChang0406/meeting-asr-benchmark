@@ -262,6 +262,9 @@ class DecodeObserver:
         self.eos_per_chunk: list[bool] = []
 
     def __enter__(self) -> DecodeObserver:
+        attrs = getattr(self._model, "__dict__", {})
+        self._had_decode = "decode" in attrs
+        self._instance_decode = attrs.get("decode")
         original = getattr(self._model, "decode", None)
         if callable(original):
             try:
@@ -276,7 +279,10 @@ class DecodeObserver:
     def __exit__(self, *exc_info: Any) -> None:
         if self._original is not None:
             try:
-                del self._model.decode  # reveal the class method again
+                if self._had_decode:
+                    self._model.decode = self._instance_decode
+                else:
+                    del self._model.decode  # reveal the class method again
             except Exception:
                 self._model.decode = self._original
             self._original = None

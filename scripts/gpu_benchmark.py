@@ -191,7 +191,9 @@ class GpuTelemetryMonitor:
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=max(1.0, self.poll_interval * 2))
-        if not self._samples:
+        # A timed-out poll may still append after join. Use one snapshot for every metric.
+        samples = self._samples.copy()
+        if not samples:
             return {
                 "sample_count": 0,
                 "gpu_util_avg_pct": None,
@@ -200,10 +202,10 @@ class GpuTelemetryMonitor:
                 "vram_used_avg_bytes": None,
                 "vram_used_max_bytes": None,
             }
-        utils = [float(s["gpu_utilization_pct"]) for s in self._samples]
-        mems = [int(s["memory_used_bytes"]) for s in self._samples]
+        utils = [float(s["gpu_utilization_pct"]) for s in samples]
+        mems = [int(s["memory_used_bytes"]) for s in samples]
         return {
-            "sample_count": len(self._samples),
+            "sample_count": len(samples),
             "gpu_util_avg_pct": round(mean(utils), 2),
             "gpu_util_p95_pct": round(compute_percentile(utils, 95.0), 2),
             "gpu_util_max_pct": round(max(utils), 2),
@@ -549,6 +551,12 @@ def parameter_dtypes(model: Any) -> list[str] | None:
         return None
 
 
+def _senko_requires_cuda(requested: str | None, devices: dict[str, Any]) -> bool:
+    return requested == "cuda" or (
+        requested == "auto" and str(devices.get("senko_device_used")).startswith("cuda")
+    )
+
+
 def find_senko_cuda_fallbacks(device_report: dict[str, Any]) -> list[str]:
     """Reasons local Senko is not running on CUDA; empty means it stays on the GPU."""
     problems: list[str] = []
@@ -698,6 +706,13 @@ def _prediction_structure_problems(name: str, prediction: dict[str, Any]) -> lis
     while non-empty speech text with empty turns/segments or malformed elements (e.g. null) fail.
     """
     problems: list[str] = []
+    if prediction.get("backend") == "vibevoice" and "text" not in prediction and "turns" not in prediction:
+        segments = prediction.get("segments")
+        problems = _timed_text_items_problems(name, "segments", segments)
+        raw = prediction.get("raw_output")
+        if not problems and isinstance(raw, str) and _is_scorable_speech_text(raw) and not _has_scorable_speech(segments):
+            problems.append(f"{name} has speech output but no scorable segments")
+        return problems
     text = prediction.get("text")
     has_text_str = "text" in prediction and isinstance(text, str)
     if not has_text_str:
@@ -1004,11 +1019,13 @@ def group_status(
         else:
             for dev_problem in find_cuda_device_fallbacks(devices):
                 problems.append(f"summary.json CUDA device check failed: {dev_problem}")
-    elif backend == "cohere-2b-vllm-senko" and isinstance(effective_cfg, dict) and effective_cfg.get("senko_device") == "cuda":
+    elif backend == "cohere-2b-vllm-senko" and isinstance(effective_cfg, dict):
         devices = summary.get("devices")
+        requested = effective_cfg.get("senko_device")
         if not isinstance(devices, dict):
-            problems.append("summary.json has no devices object")
-        else:
+            if requested in ("cuda", "auto"):
+                problems.append("summary.json has no devices object")
+        elif _senko_requires_cuda(requested, devices):
             for dev_problem in find_senko_cuda_fallbacks(devices):
                 problems.append(f"summary.json Senko CUDA device check failed: {dev_problem}")
 
@@ -1550,19 +1567,18 @@ def main() -> None:
     try:
         # Stage 1: Cold load once
         cold_load_seconds = runner.load()
+        devices = runner.device_report()
 
         if args.backend in {"cohere-2b-cuda-senko", "cohere-nano-cuda-senko"}:
             # device_map="auto" may offload weights to CPU; Senko may pick another device than requested.
-            devices = runner.device_report()
             fallbacks = find_cuda_device_fallbacks(devices)
             if fallbacks:
                 raise RuntimeError(
                     f"{args.backend} is not running on the GPU: {'; '.join(fallbacks)} "
                     f"(devices: {json.dumps(devices)})"
                 )
-        elif args.backend == "cohere-2b-vllm-senko" and args.senko_device == "cuda":
+        elif args.backend == "cohere-2b-vllm-senko" and _senko_requires_cuda(args.senko_device, devices):
             # ASR runs on the remote vLLM server; verify only local Senko actually runs on CUDA.
-            devices = runner.device_report()
             fallbacks = find_senko_cuda_fallbacks(devices)
             if fallbacks:
                 raise RuntimeError(
@@ -1600,8 +1616,10 @@ def main() -> None:
             if telemetry_peak:
                 vram_source = "nvidia_smi_telemetry_max"
         else:
-            warm_peak_vram_bytes = cuda_peak_vram or telemetry_peak
-            vram_source = vram_source or ("nvidia_smi_telemetry_max" if telemetry_peak else None)
+            warm_peak_vram_bytes = cuda_peak_vram
+            if not cuda_peak_vram and telemetry_peak is not None:
+                warm_peak_vram_bytes = telemetry_peak
+                vram_source = "nvidia_smi_telemetry_max"
 
         prediction_files: list[str | None] = [None] * len(warm_results)
         if args.save_predictions:

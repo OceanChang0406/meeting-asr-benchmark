@@ -25,8 +25,8 @@ This directory contains reproducible Docker, environment-check, Colab, and GPU s
 | --- | --- | :---: | --- | --- |
 | **Google Colab L4** | L4 24 GB | `sm_89` | CUDA 12.9, PyTorch `2.8.0+cu129` | P-003B and P-004 through 60 min |
 | **Google Colab L4** | L4 24 GB | `sm_89` | CUDA 12.8, PyTorch `2.8.0+cu128` | [P-006B regression](../../docs/benchmarks.md#p-006b-l4-regression), 10 groups |
-| **GPUTW RTX 3090** | RTX 3090 24 GB | `sm_86` | `nvidia/cuda:12.4.1-runtime-ubuntu22.04`, PyTorch >= 2.5 | Target *(unverified)*: automation & `vLLM` concurrency sweep |
-| **GPUTW RTX 5090** | RTX 5090 32 GB | `sm_120` | `nvidia/cuda:12.8.0-devel-ubuntu22.04`, CUDA >= 12.8, PyTorch >= 2.7, `TORCH_CUDA_ARCH_LIST=12.0` | Target *(unverified)*: native BF16 VibeVoice long-audio / FP8 |
+| **GPUTW RTX 3090** | RTX 3090 24 GB | `sm_86` | `nvidia/cuda:13.2.0-runtime-ubuntu24.04`, PyTorch 2.15.0 | Target *(unverified)*: automation & `vLLM` concurrency sweep |
+| **GPUTW RTX 5090** | RTX 5090 32 GB | `sm_120` | `nvidia/cuda:13.2.0-devel-ubuntu24.04`, CUDA 13.2, PyTorch 2.15.0, `TORCH_CUDA_ARCH_LIST=12.0` | Target *(unverified)*: native BF16 VibeVoice long-audio / FP8 |
 
 ---
 
@@ -39,7 +39,7 @@ This directory contains reproducible Docker, environment-check, Colab, and GPU s
 2. **Cohere Transcribe 2 Nano CUDA** (`CohereLabs/cohere-transcribe-2.0-nano`)
    * Same Transformers API, lighter 450M footprint; CLI backend: `cohere-nano-cuda-senko`.
 3. **Senko CUDA (`CAM++`)** ([narcotic-sh/senko](https://github.com/narcotic-sh/senko))
-   * Install with `pip install "senko[nvidia] @ git+https://github.com/narcotic-sh/senko.git"` for Compute Capability >= 7.5 (`L4`, `RTX 3090`, `RTX 5090`); runs via `Senko Diarizer(device="cuda")`.
+   * The Dockerfile installs base `senko` from Git and requests `Senko Diarizer(device="cuda")`. The separate Colab recipe uses `"senko[nvidia] @ git+https://github.com/narcotic-sh/senko.git"`. Do not add its CUDA 12 extra to the CUDA 13 image.
 4. **pyannote `community-1` CUDA** (`pyannote/speaker-diarization-community-1`, `pyannote-audio>=4.0`)
    * Supports `device="cuda"` (`exclusive` mode) via `src/diarization/pyannote_runner.py`.
 5. **Cohere 2B `vLLM`** (`CohereLabs/cohere-transcribe-2.0-vllm`, Docker image `vllm/vllm-openai:cohere-asr-v2`)
@@ -78,6 +78,8 @@ P-006B measured each 25-minute configuration three times. Live multi-run `60m` l
 
 ## 4. Quick Usage
 
+With `--config configs/cuda_default.yaml`, `allow_online: true` overrides the offline CLI default and clears `HF_HUB_OFFLINE=1`. Use `--no-allow-online` for offline runs. The wrapper creates the results directory before preflight for diagnostics and creates the model cache only after preflight succeeds.
+
 ### Shell Environment Variables (`start_vllm_cohere.sh` & `run_gputw_benchmark.sh`)
 * `start_vllm_cohere.sh`: `REQUIRE_CUDA` (defaults to `1`; runs `deploy/cuda/check_env.py --require-cuda` **before** creating `HF_HOME`, touching containers, or launching `docker run`), `VLLM_ENV_CHECK_OUT` (defaults to `/tmp/vllm_env_check.json`), `PYTHON_BIN`, `VLLM_IMAGE`, `VLLM_MODEL`, `VLLM_SERVED_NAME`, `VLLM_CONTAINER_NAME`, `VLLM_PORT`, `VLLM_BIND_HOST` (defaults to `127.0.0.1`), `VLLM_GPU_MEM_UTIL`, `VLLM_MAX_NUM_SEQS`, `VLLM_MAX_BATCHED_TOKENS`, `VLLM_WAIT_TIMEOUT_SEC`, `VLLM_PROBE_HOST` (default `127.0.0.1`), `VLLM_WAIT_POLL_INTERVAL_SEC` (default `3` seconds), `HF_HOME` (defaults to `/vault/hf_cache`).
 * `run_gputw_benchmark.sh`: `HF_HOME` (defaults to `/vault/hf_cache`), `REQUIRE_CUDA` (defaults to `1`; enforces `--require-cuda` before workload execution — set `0` for CPU dry-run tests), `AUTO_SHUTDOWN` (`1` to trigger shutdown on exit), `DRY_RUN_SHUTDOWN` (`1` to flush `run_status.json` & skip shutdown for local tests), `PYTHON_BIN` (override Python interpreter).
@@ -95,6 +97,13 @@ python deploy/cuda/check_env.py --require-cuda --require-gpu "NVIDIA L4" --out /
 ```
 
 ### Build GPUTW Docker Image (Clean Checkout or Extracted Bundle)
+
+The Linux lock targets Torch `2.15.0` with `cuda-toolkit 13.2.2` and CUDA 13 libraries. The Dockerfile constrains Torch and Hugging Face Hub during Git installs, compiles Senko's C++ Fbank library and checks the Torch build and Senko imports. Image tag availability, dependency resolution, driver compatibility and Senko GPU execution still need a real build and device check. The earlier L4 environments and the separate vLLM server image have their own dependencies.
+
+**RTX 3090 driver preflight**. Check the provider's host driver before boot if available, then run `nvidia-smi` first on startup. Read **Driver Version** and verify NVIDIA container GPU access before building. Target Linux driver branch **595 or newer** for native CUDA 13.2 support. Branches **580–594** require CUDA 13 minor-version compatibility, which limits some features and PTX JIT. GeForce RTX 3090 does not support the `cuda-compat` forward-compatibility package. Below **580** (for example, a CUDA 12.x host driver), stop before building this CUDA 13.2 image. Use a separately validated cu128 stack on a compatible driver or the host's compatible environment. Changing the base image alone does not change the locked Torch runtime.
+
+With Git build arguments and a supplied commit, the image records the digest and count of the allowlisted files copied into the image. An existing bundle version file takes precedence. Without either source, provenance remains unknown.
+
 ```bash
 # 1) From a clean Git checkout (pass build-args if preserving commit SHA inside container):
 docker build -f deploy/cuda/Dockerfile \
@@ -107,7 +116,7 @@ docker build -f deploy/cuda/Dockerfile -t asr-cuda:latest .
 
 # For RTX 5090 (Blackwell sm_120):
 docker build -f deploy/cuda/Dockerfile \
-  --build-arg BASE_IMAGE=nvidia/cuda:12.8.0-devel-ubuntu22.04 \
+  --build-arg BASE_IMAGE=nvidia/cuda:13.2.0-devel-ubuntu24.04 \
   --build-arg TORCH_CUDA_ARCH=12.0 \
   -t asr-cuda:sm120 .
 ```
@@ -149,7 +158,7 @@ bash deploy/cuda/run_gputw_benchmark.sh /vault/asr_results/run_01 \
 * **Continuous GPU Telemetry (`GpuTelemetryMonitor`)**: Polls `nvidia-smi` every `0.5s` in a background daemon thread during measurement and each concurrency level, reporting `sample_count`, `gpu_util_avg_pct`, `gpu_util_p95_pct`, `gpu_util_max_pct`, `vram_used_avg_bytes`, and `vram_used_max_bytes`.
 * **Cost Formula**: `audio_hours_per_wall_hour = (audio_seconds * succeeded_requests) / wall_clock_seconds`; `cost_per_audio_hour = gpu_hourly_cost / audio_hours_per_wall_hour` (reported in `--currency`, e.g., `TWD/hr` on GPUTW).
 * **Provenance Tracking**: Records `provenance` (`git_commit`, `git_dirty`, `benchmark_timestamp_utc`, `audio_sha256`, `effective_config`, `config_sha256`, `model_revisions`, `runtime_versions`, `platform`, `device`) with automatic `.bundle_version.json` fallback when running inside exported bundles without `.git/`. CUDA Transformers reads `model.config._commit_hash` or falls back to local cache snapshot resolution (`local_files_only=True`, validated 40-char SHA; recording `null` when unavailable, e.g., remote vLLM servers), separate from the execution `backend` field.
-* **ASR and Senko device checks**: For the two `*-cuda-senko` backends the run ends with an error, before any inference and without a summary, when an ASR weight is not on CUDA (`device_map="auto"` may offload to CPU) or Senko does not run on CUDA, whatever device was requested or reported. For `cohere-2b-vllm-senko`, when `--senko-device cuda` is requested, the run and `group_status()` verify only local Senko's actual device (`asr_parameter_devices` is not required because ASR runs on the remote vLLM server). Senko must report `cuda` or `cuda:<nonnegative integer>`. A mismatch reports the requested, loader-resolved and actual devices. The summary's `devices` block records what was found. This check does not cover individual feature extraction or clustering operations.
+* **ASR and Senko device checks**: For the two `*-cuda-senko` backends the run ends with an error, before any inference and without a summary, when an ASR weight is not on CUDA (`device_map="auto"` may offload to CPU) or Senko does not run on CUDA, whatever device was requested or reported. For `cohere-2b-vllm-senko`, when `--senko-device cuda` is requested or `--senko-device auto` resolves to CUDA, the run and `group_status()` verify only local Senko's actual device (`asr_parameter_devices` is not required because ASR runs on the remote vLLM server). Senko must report `cuda` or `cuda:<nonnegative integer>`. A mismatch reports the requested, loader-resolved and actual devices. The summary's `devices` block records what was found. This check does not cover individual feature extraction or clustering operations.
 * **Per-run results**: `warm_inference.per_run` lists every measured run's `processing_seconds`, `end_to_end_seconds` and `rtf` (processing seconds divided by the WAV's audio seconds). `--save-predictions` also writes each measured run next to the summary as `<summary stem>.run<N>.json`, in the shape `scripts/benchmark.py` writes, so `scripts/score.py` scores every run. `accuracy` in the summary covers the last measured run only (`accuracy.measured_run`). A failed run writes no summary and no predictions.
 * **Peak VRAM and its source**: `resources.peak_vram_source` says whether `peak_vram_bytes` is PyTorch's allocator peak since the reset before the measured runs (`torch_max_memory_allocated`; it excludes the CUDA context and non-PyTorch allocations), a single `nvidia-smi` snapshot, or the maximum of the `nvidia-smi` telemetry (`nvidia_smi_telemetry_max`, which for the vLLM backend is the only source that sees the server).
 * **Ground truth pairing**: A `--gt` file that names another audio file (`audio`) or another duration (`audio_seconds`) is refused before the models load.
@@ -471,7 +480,7 @@ Only `cohere-2b-vllm-senko`; **one mode and one level per CLI invocation** via `
 
 ### Cost & Summary Table Contract (A-05)
 
-Report every run row with: hardware, backend, slice, mode, concurrency, sample count (`total_requests`, `succeeded`, `failed`), `success_rate`, `audio_hours_per_wall_hour`, `P50 / P95 / P99` latency, `peak_vram_bytes` (+ `peak_vram_source`), GPU utilization, `cost_per_audio_hour`, and `currency`.
+For each hardware, backend and slice, read mode and concurrency from `concurrency_sweep[mode][i]`. Report `total_requests`, `succeeded`, `failed`, `success_rate`, `audio_hours_per_wall_hour`, `total_seconds` percentiles (P50/P95/P99) and `cost_per_audio_hour`. Use `warm_inference.currency` for the configured currency. For each level report that row’s `gpu_telemetry.vram_used_max_bytes` (source `nvidia_smi_telemetry_max` when sampled) and `gpu_telemetry.gpu_util_avg_pct`. Leave missing samples unknown. The separate `resources.peak_vram_bytes` and `resources.peak_vram_source` describe warm measurements only and cannot substitute for per-level peaks.
 
 * **Accuracy** is taken from an independent GT-scored single-request run (`scripts/score.py`), never inferred from concurrent HTTP stress tests.
 * **Unit cost rule**: `audio_hours_per_wall_hour = (audio_seconds * succeeded) / wall_clock_seconds`; `cost_per_audio_hour = gpu_hourly_cost / audio_hours_per_wall_hour`. Failed requests are excluded from succeeded throughput; when `succeeded == 0` or `gpu_hourly_cost` is unset, `cost_per_audio_hour` is `null` (never `0`).

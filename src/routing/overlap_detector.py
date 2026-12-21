@@ -169,6 +169,8 @@ def build_fallback_windows(
     if not overlap_intervals:
         return []
 
+    if not max_window_seconds > 0:
+        raise ValueError("max_window_seconds must be positive")
     sorted_overlaps = sorted(overlap_intervals, key=lambda x: (x["start"], x["end"]))
     expanded: list[dict[str, Any]] = []
     for item in sorted_overlaps:
@@ -206,8 +208,15 @@ def build_fallback_windows(
             s = max(0.0, round(win["start"], 3))
             e = min(audio_duration, round(win["end"], 3))
 
-        # Split any single expanded window still exceeding max_window_seconds cleanly at pauses.
+        # If the union cannot fit, split only the suffix not already covered.
         cur_s = s
+        if (
+            snapped and s < snapped[-1]["end"] and e > s
+            and max(snapped[-1]["end"], e) - snapped[-1]["start"] > max_window_seconds
+        ):
+            cur_s = min(e, snapped[-1]["end"])
+            # Credit the covered prefix using the same proportional split as the suffix.
+            snapped[-1]["overlap_seconds"] += win["overlap_seconds"] * ((cur_s - s) / (e - s))
         while cur_s < e:
             if e - cur_s <= max_window_seconds:
                 sub_e = e
@@ -219,10 +228,11 @@ def build_fallback_windows(
                     snap_tolerance=min(snap_tolerance, max_window_seconds * 0.25),
                     pause_gap=pause_gap,
                 )
-                sub_e = min(e, max(cur_s + 1.0, sub_e))
-            chunk_ov = win["overlap_seconds"] if (cur_s == s and sub_e == e) else round(
-                win["overlap_seconds"] * ((sub_e - cur_s) / max(1e-6, e - s)), 3
-            )
+                cap = cur_s + max_window_seconds
+                sub_e = min(e, cap, max(cur_s + 1.0, sub_e))
+                if sub_e <= cur_s:
+                    raise ValueError("max_window_seconds is too small to advance")
+            chunk_ov = win["overlap_seconds"] * ((sub_e - cur_s) / (e - s))
             if (
                 snapped
                 and cur_s <= snapped[-1]["end"]
@@ -232,6 +242,8 @@ def build_fallback_windows(
                 snapped[-1]["overlap_count"] += win["overlap_count"]
                 snapped[-1]["overlap_seconds"] += chunk_ov
             else:
+                if snapped:
+                    cur_s = max(cur_s, snapped[-1]["end"])
                 snapped.append(
                     {
                         "start": cur_s,

@@ -13,7 +13,10 @@ export HF_HOME="${HF_HOME:-/vault/hf_cache}"
 export HF_HUB_DISABLE_TELEMETRY=1
 export HF_HUB_DISABLE_XET=1
 
-mkdir -p "${HF_HOME}" "${RESULT_DIR}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# Keep preflight diagnostics even if CUDA is unavailable.
+mkdir -p "${RESULT_DIR}"
 
 START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 STATUS_FILE="${RESULT_DIR}/run_status.json"
@@ -64,5 +67,6 @@ CHECK_ENV_ARGS=(--out "${RESULT_DIR}/env_check.json")
 if [[ "${REQUIRE_CUDA:-1}" == "1" ]]; then
   CHECK_ENV_ARGS+=(--require-cuda)
 fi
-"${PYTHON_BIN}" deploy/cuda/check_env.py "${CHECK_ENV_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
+"${PYTHON_BIN}" "${REPO_ROOT}/deploy/cuda/check_env.py" "${CHECK_ENV_ARGS[@]}" 2>&1 | tee -a "${LOG_FILE}"
+mkdir -p "${HF_HOME}"
 "$@" 2>&1 | tee -a "${LOG_FILE}"

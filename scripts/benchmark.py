@@ -113,10 +113,22 @@ def validate_yaml_defaults(
         raise ValueError(f"Unknown YAML config keys: {sorted(unknown)}")
 
     validated: dict[str, Any] = {}
-    for key, val in pre_defaults.items():
+    for key, raw in pre_defaults.items():
         action = option_actions[key]
-        if val is not None:
-            if isinstance(action, argparse.BooleanOptionalAction):
+        many = action.nargs in ("+", "*")
+        # Guard thresholds are checked after CLI overrides by resolve_cohere_guard.
+        if raw is None and not many and action.nargs != 0 and (
+            action.default is None or key.startswith("cohere_guard_")
+        ):
+            validated[key] = None
+            continue
+        if many and (not isinstance(raw, list) or (action.nargs == "+" and not raw)):
+            raise ValueError(f"Invalid list for YAML key {key!r}")
+        values = []
+        for val in (raw if many else [raw]):
+            if val is None or isinstance(val, (dict, list)):
+                raise ValueError(f"YAML key {key!r} requires a non-null scalar value")
+            if isinstance(action, (argparse.BooleanOptionalAction, argparse._StoreTrueAction, argparse._StoreFalseAction)):
                 if not isinstance(val, bool):
                     raise ValueError(f"YAML key {key!r} must be a boolean, got {type(val).__name__}")
             elif action.type is not None:
@@ -132,7 +144,8 @@ def validate_yaml_defaults(
                 raise ValueError(
                     f"Invalid value {val!r} for YAML key {key!r}; expected one of {tuple(action.choices)}"
                 )
-        validated[key] = val
+            values.append(val)
+        validated[key] = values if many else values[0]
     return validated
 
 

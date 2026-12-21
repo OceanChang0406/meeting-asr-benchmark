@@ -6,6 +6,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from scripts.export_deploy_bundle import export_deploy_bundle
@@ -25,6 +26,55 @@ from src.eval.provenance import (
 
 
 class TestProvenanceAndCompatibility(unittest.TestCase):
+    def test_non_object_metadata_and_symlink_root(self):
+        from scripts.export_deploy_bundle import collect_bundle_paths
+        from src.eval.provenance import verify_bundle_integrity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = Path(__file__).resolve().parents[1]
+            alias = root / "alias"
+            alias.symlink_to(repo, target_is_directory=True)
+            self.assertEqual([p.relative_to(alias) for p in collect_bundle_paths(alias)],
+                             [p.relative_to(repo) for p in collect_bundle_paths(repo)])
+            (root / BUNDLE_VERSION_FILE).write_text("[]")
+            self.assertEqual(verify_bundle_integrity(root)["status"], "mismatch")
+
+    def test_container_provenance_direct_script_without_pythonpath(self):
+        from src.eval.provenance import verify_bundle_integrity
+
+        script = Path(__file__).resolve().parents[1] / "deploy/cuda/write_provenance.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("fixture")
+            env = os.environ.copy()
+            env.pop("PYTHONPATH", None)
+            subprocess.run(
+                [sys.executable, str(script), "--app-root", tmp, "--git-commit", "abc1234"],
+                cwd=tmp, env=env, check=True,
+            )
+            self.assertEqual(verify_bundle_integrity(root)["status"], "verified")
+
+    def test_build_arg_provenance_round_trip(self):
+        from deploy.cuda.write_provenance import write_container_provenance
+        from src.eval.provenance import verify_bundle_integrity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            readme = root / "README.md"
+            readme.write_text("original")
+            with self.assertRaises(ValueError):
+                write_container_provenance(root, git_commit="abc1234", git_dirty="unknown")
+            self.assertTrue(write_container_provenance(root, git_commit="abc1234", git_dirty="false"))
+            meta = (root / BUNDLE_VERSION_FILE).read_bytes()
+            self.assertFalse(write_container_provenance(root, git_commit="other"))
+            self.assertEqual((root / BUNDLE_VERSION_FILE).read_bytes(), meta)
+            self.assertEqual(verify_bundle_integrity(root)["status"], "verified")
+            self.assertEqual(json.loads(meta)["bundle_file_count"], 1)
+            readme.write_text("changed")
+            self.assertEqual(verify_bundle_integrity(root)["status"], "mismatch")
+
+    @patch.dict(os.environ, {"HF_TOKEN": "hf_synthetic_test_only", "HF_HOME": "/Users/test-user/cache"})
     def test_collect_provenance_in_git_repo_and_config_hash(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             audio = Path(tmpdir) / "sample.wav"

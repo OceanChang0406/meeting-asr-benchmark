@@ -25,6 +25,24 @@ from src.eval.metrics import (
 
 
 class TestEvalMetrics(unittest.TestCase):
+    def test_cpcer_keeps_unassigned_hallucination(self):
+        ref = [dict(start=0, end=1, text="甲", speaker="__unassigned__")]
+        hyp = ref + [dict(start=1, end=2, text="乙乙乙乙", speaker=None)]
+        result = compute_cpcer(ref, hyp)
+        self.assertEqual(result["hyp_chars"], 5)
+        self.assertEqual(result["hyp_speakers"], ["__unassigned__"])
+        self.assertEqual(result["cpcer"], compute_cer("甲", "甲乙乙乙乙")["cer"])
+
+    def test_cpcer_unassigned_text_cannot_match_reference(self):
+        ref = [dict(start=0, end=2, speaker="A", text="你好世界")]
+        hyp = [dict(ref[0], speaker=None)]
+        result = compute_cpcer(ref, hyp)
+        self.assertEqual(result["speaker_mapping"], {})
+        self.assertEqual(result["hyp_speakers"], [])
+        self.assertEqual((result["edits"], result["hyp_chars"], result["cpcer"]), (8, 4, 2.0))
+        empty = compute_cpcer([], hyp)
+        self.assertEqual((empty["edits"], empty["hyp_chars"], empty["cpcer"]), (4, 4, 1.0))
+
     def test_normalize_eval_text(self):
         self.assertEqual(
             normalize_eval_text("[Silence] 你好，Wiegand-26！ OK? [Environmental Sounds]"),

@@ -65,10 +65,8 @@ TRACKED_RUNTIME_PACKAGES = (
 
 
 def _has_symlink_component(repo_root: Path, rel_path: Path) -> bool:
-    """Return True if any path component between repo_root and rel_path (inclusive) is a symlink."""
+    """Return True if any path component below repo_root up to and including rel_path is a symlink."""
     cur = repo_root
-    if cur.is_symlink():
-        return True
     for part in rel_path.parts:
         cur = cur / part
         if cur.is_symlink():
@@ -221,7 +219,9 @@ def verify_bundle_integrity(repo_root: Path) -> dict[str, Any]:
 
     try:
         data = json.loads(bundle_meta.read_text(encoding="utf-8"))
-    except Exception:
+        if not isinstance(data, dict):
+            raise ValueError("Bundle metadata must be an object")
+    except (OSError, ValueError):
         return {
             "source": "bundle",
             "status": "mismatch",

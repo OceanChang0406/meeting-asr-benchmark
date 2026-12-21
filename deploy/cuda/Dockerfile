@@ -1,5 +1,5 @@
-# Configurable base image: use nvidia/cuda:12.8.0-devel-ubuntu22.04 for RTX 5090 (sm_120)
-ARG BASE_IMAGE=nvidia/cuda:12.4.1-runtime-ubuntu22.04
+# Configurable base image: use nvidia/cuda:13.2.0-devel-ubuntu24.04 for RTX 5090 (sm_120)
+ARG BASE_IMAGE=nvidia/cuda:13.2.0-runtime-ubuntu24.04
 FROM ${BASE_IMAGE}
 
 ARG TORCH_CUDA_ARCH=""
@@ -12,6 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
     ca-certificates \
     curl \
     ffmpeg \
@@ -29,10 +30,13 @@ COPY pyproject.toml uv.lock /app/
 # Install locked base + CUDA extras without Apple-only packages (mlx-audio / senko Darwin marker skipped)
 RUN uv sync --frozen --extra cuda --no-dev
 
-# Install cutting-edge Transformers for Cohere Transcribe 2 + VibeVoice-ASR-HF + Senko NVIDIA CUDA
-RUN uv pip install --python .venv/bin/python \
+# Keep the locked CUDA 13 stack. The Senko NVIDIA extra pulls CUDA 12 libraries.
+RUN printf '%s\n' 'torch==2.15.0' 'huggingface-hub==2.7.0' > /tmp/asr-constraints.txt && \
+    uv pip install --python .venv/bin/python --no-upgrade --constraint /tmp/asr-constraints.txt \
     "transformers[torch,audio] @ git+https://github.com/huggingface/transformers" \
-    "senko[nvidia] @ git+https://github.com/narcotic-sh/senko.git"
+    "senko @ git+https://github.com/narcotic-sh/senko.git"
+
+RUN .venv/bin/python -c "import torch; import senko; from senko.vad_local_pyannote import LocalSegmentationVADCuda; assert torch.__version__.split('+')[0] == '2.15.0' and (torch.version.cuda or '').startswith('13.')"
 
 ARG GIT_COMMIT=""
 ARG GIT_DIRTY=""

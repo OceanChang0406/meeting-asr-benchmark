@@ -173,6 +173,22 @@ class TestTimedEdits(unittest.TestCase):
 
 
 class TestAttributeErrorsCli(unittest.TestCase):
+    def test_empty_reference_window_and_final_endpoint(self):
+        from scripts.attribute_errors import attribute_prediction
+
+        pred = {
+            "turns": [dict(start=1, end=2, text="甲", speaker="A")],
+            "segments": [dict(start=2, end=2, text="甲")],
+        }
+        report = attribute_prediction({"turns": []}, pred, window=(1, 9), bin_seconds=1, audio=None)
+        self.assertEqual(report["audio_seconds"], 2)
+        self.assertEqual(report["window"]["end"], 2)
+        self.assertEqual(report["window"]["inside"]["edits"], 1)
+        self.assertEqual(sum(item["edits"] for item in report["window"]["outside"]), 0)
+        self.assertEqual([item["edits"] for item in report["bins"]], [0, 1])
+        empty = attribute_prediction({"turns": []}, {"turns": []}, window=None, bin_seconds=1, audio=None)
+        self.assertEqual(empty["audio_seconds"], 0)
+
     GT = [
         {"start": 0.0, "end": 4.0, "speaker": "A", "text": "今天天氣如何"},
         {"start": 4.5, "end": 9.0, "speaker": "B", "text": "明天會下雨"},

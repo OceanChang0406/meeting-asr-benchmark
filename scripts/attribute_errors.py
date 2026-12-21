@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -72,15 +73,19 @@ def _region_row(
     edits: list[Any],
     ref_turns: list[dict[str, Any]],
     chunk_starts: list[float] | None,
+    include_end: bool = False,
 ) -> dict[str, Any]:
-    """One half-open [start, end) region. ``chunk_starts`` is None when no audio was given."""
+    """Use half-open regions except for the final non-empty region."""
+    def contains(time: float | None) -> bool:
+        return time is not None and (start <= time < end or (include_end and start < end == time))
+
     def indexes_inside(times: list[float | None]) -> list[int]:
-        return [index for index, time in enumerate(times) if time is not None and start <= time < end]
+        return [index for index, time in enumerate(times) if contains(time)]
 
     ref_inside, hyp_inside = indexes_inside(ref_times), indexes_inside(hyp_times)
     row: dict[str, Any] = {"start": round(start, 3), "end": round(end, 3), "sub": 0, "del": 0, "ins": 0}
     for edit in edits:
-        if edit.time is not None and start <= edit.time < end:
+        if contains(edit.time):
             row["sub" if edit.op == SUB else "del" if edit.op == DEL else "ins"] += 1
     row["edits"] = row["sub"] + row["del"] + row["ins"]
     row["ref_chars"] = len(ref_inside)
@@ -119,7 +124,7 @@ def _whole_file_row(
 
 
 def attribute_prediction(
-    gt_data: dict[str, Any],
+    gt_data: dict[str, Any] | list[dict[str, Any]],
     pred_data: dict[str, Any],
     *,
     window: tuple[float, float] | None,
@@ -136,7 +141,15 @@ def attribute_prediction(
     hyp_times = normalized_char_times(hyp_turns, words)
     hyp_norm = normalize_eval_text(_turns_to_full_text(hyp_turns))
 
-    duration = float(pred_data.get("audio_seconds") or max(float(t["end"]) for t in ref_turns))
+    if not math.isfinite(bin_seconds) or bin_seconds <= 0:
+        raise ValueError("bin_seconds must be finite and positive")
+    gt_duration = gt_data.get("audio_seconds") if isinstance(gt_data, dict) else None
+    duration = float(
+        pred_data.get("audio_seconds") or gt_duration
+        or max((float(t["end"]) for t in ref_turns or hyp_turns), default=0.0)
+    )
+    if not math.isfinite(duration) or duration < 0:
+        raise ValueError("Invalid audio duration")
     chunk_starts: list[float] | None = None
     if audio is not None:
         chunk_starts = [span[0] / 16000 for span in cohere_chunk_boundaries(load_wav_mono_16k(audio), 16000)]
@@ -145,10 +158,13 @@ def attribute_prediction(
     while edges[-1] + bin_seconds < duration:
         edges.append(edges[-1] + bin_seconds)
     edges.append(duration)
-    bins = [
-        _region_row(start, end, ref_times=ref_times, hyp_times=hyp_times, hyp_norm=hyp_norm, edits=edits, ref_turns=ref_turns, chunk_starts=chunk_starts)
-        for start, end in zip(edges, edges[1:])
-    ]
+    def region(start: float, end: float) -> dict[str, Any]:
+        return _region_row(
+            start, end, ref_times=ref_times, hyp_times=hyp_times, hyp_norm=hyp_norm,
+            edits=edits, ref_turns=ref_turns, chunk_starts=chunk_starts, include_end=end == duration,
+        )
+
+    bins = [region(start, end) for start, end in zip(edges, edges[1:])]
     placed = sum(row["edits"] for row in bins)
     report: dict[str, Any] = {
         "backend": pred_data.get("backend"),
@@ -170,9 +186,10 @@ def attribute_prediction(
     }
     if window is not None:
         start, end = window
-
-        def region(start: float, end: float) -> dict[str, Any]:
-            return _region_row(start, end, ref_times=ref_times, hyp_times=hyp_times, hyp_norm=hyp_norm, edits=edits, ref_turns=ref_turns, chunk_starts=chunk_starts)
+        if not (math.isfinite(start) and math.isfinite(end) and start < end):
+            raise ValueError("Invalid attribution window")
+        start = min(duration, max(0.0, start))
+        end = min(duration, max(0.0, end))
 
         report["window"] = {"start": start, "end": end, "inside": region(start, end), "outside": [region(0.0, start), region(end, duration)]}
     return report
@@ -196,11 +213,11 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=None, help="Optional output JSON report")
     args = parser.parse_args()
 
-    if args.bin_seconds <= 0:
+    if not math.isfinite(args.bin_seconds) or args.bin_seconds <= 0:
         parser.error("--bin-seconds must be positive")
     window = None
     if args.window is not None:
-        if not (0.0 <= args.window[0] < args.window[1]):
+        if not (0.0 <= args.window[0] < args.window[1] < math.inf):
             parser.error("--window must satisfy 0 <= START < END")
         window = (args.window[0], args.window[1])
 

@@ -840,7 +840,15 @@ class TestCudaP0Fixes(unittest.TestCase):
         self.assertIn(".bundle_version.jso[n]", dockerfile)
         self.assertIn("deploy/cuda/write_provenance.py", dockerfile)
         self.assertIn('ARG GIT_COMMIT=""', dockerfile)
-        self.assertIn('"senko[nvidia] @ git+https://github.com/narcotic-sh/senko.git"', dockerfile)
+        self.assertIn('"senko @ git+https://github.com/narcotic-sh/senko.git"', dockerfile)
+        self.assertIn("nvidia/cuda:13.2.", dockerfile)
+        self.assertNotIn("senko[nvidia]", dockerfile)
+        for required in (
+            "build-essential", "--no-upgrade", "--constraint", "torch==2.15.0",
+            "huggingface-hub==2.7.0", 'import senko', "from senko.vad_local_pyannote import LocalSegmentationVADCuda",
+            "(torch.version.cuda or '').startswith('13.')",
+        ):
+            self.assertIn(required, dockerfile)
         self.assertIn('CMD ["python", "deploy/cuda/check_env.py"]', dockerfile)
         self.assertNotIn("ENTRYPOINT", dockerfile)
 
@@ -1730,6 +1738,25 @@ class TestColabNotebookStep1Offline(unittest.TestCase):
             text=True,
             check=False,
         )
+
+    def test_step1_replaces_stale_tree_and_rejects_changed_content(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            bundle = sandbox / "content/asr_deploy_bundle.tar.gz"
+            stale = bundle.parent / "ASR/scripts/old.py"
+            stale.parent.mkdir(parents=True)
+            stale.write_text("stale")
+            export_deploy_bundle(bundle, repo_root=REPO_ROOT)
+            proc = self._run(sandbox, env={})
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(stale.exists())
+            root = bundle.parent / "ASR"
+            (root / "README.md").write_text("changed")
+            with tarfile.open(bundle, "w:gz") as archive:
+                archive.add(root, arcname="ASR")
+            proc = self._run(sandbox, env={})
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Bundle content fingerprint mismatch", proc.stderr)
 
     def test_step1_prints_the_digest_and_the_bundle_version(self):
         with tempfile.TemporaryDirectory() as tmpdir:

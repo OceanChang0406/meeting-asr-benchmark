@@ -120,14 +120,22 @@ def linear_fallback_align(
     if not words:
         return []
 
-    dur = max(0.01 * len(words), float(chunk_seconds))
-    step = dur / len(words)
+    duration = max(0.0, float(chunk_seconds))
+    limit = offset + duration
+
+    def boundary(index: int) -> float:
+        if index == 0:
+            return offset
+        if index == len(words):
+            return limit
+        return min(limit, max(offset, round(offset + duration * (index / len(words)), 3)))
+
     return [
         {
             "word": word,
             "text": word,
-            "start": round(offset + idx * step, 3),
-            "end": round(offset + (idx + 1) * step, 3),
+            "start": boundary(idx),
+            "end": boundary(idx + 1),
         }
         for idx, word in enumerate(words)
     ]

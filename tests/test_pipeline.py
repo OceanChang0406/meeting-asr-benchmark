@@ -40,6 +40,23 @@ from src.routing.overlap_detector import build_fallback_windows, enforce_fallbac
 
 
 class TestCoherePatch(unittest.TestCase):
+    def test_dense_fallback_never_leaves_chunk(self):
+        from unittest.mock import Mock
+        from src.asr.cohere_patch import linear_fallback_align
+
+        tokenizer = Mock()
+        tokenizer.encode.return_value.tokens = ["▁a"] * 100
+        tokenizer.decode.return_value = "a"
+        for duration in (0.0, 0.0027):
+            words = linear_fallback_align(tokenizer, "a", "en", duration, offset=1.0006)
+            self.assertEqual(len(words), 100)
+            last = 1.0006
+            for word in words:
+                self.assertLessEqual(last, word["start"])
+                self.assertLessEqual(word["start"], word["end"])
+                last = word["end"]
+            self.assertLessEqual(last, 1.0006 + duration)
+
     def test_utf8_byte_fallback_reassembly(self):
         # "卡" in UTF-8 is E5 8D A1; "臉" is E8 87 89
         pieces = ["▁", "你", "要", "<0xE5>", "<0x8D>", "<0xA1>", "機", "<0xE8>", "<0x87>", "<0x89>"]
@@ -169,6 +186,15 @@ class TestCoherePatch(unittest.TestCase):
 
 
 class TestAligner(unittest.TestCase):
+    def test_nested_words_preserve_turn_extent(self):
+        from src.alignment.aligner import align_words_to_turns
+
+        words = [dict(start=1, end=5, text="甲"), dict(start=2, end=3, text="乙")]
+        turn = align_words_to_turns(words, [dict(start=0, end=6, speaker="a")])["turns"][0]
+        self.assertEqual((turn["start"], turn["end"]), (1, 5))
+        clipped = align_words_to_turns([dict(start=2, end=1, text="甲")], [])["turns"][0]
+        self.assertEqual((clipped["start"], clipped["end"]), (2, 2))
+
     def test_nearest_neighbor_and_pause_snap(self):
         turns = [
             {"start": 1.0, "end": 2.0, "speaker": "SPEAKER_01"},
@@ -337,6 +363,40 @@ class TestPyannoteRunner(unittest.TestCase):
 
 
 class TestHybridRouting(unittest.TestCase):
+    def test_capped_fallback_preserves_overlap_seconds(self):
+        from src.routing.overlap_detector import build_fallback_windows
+
+        windows = build_fallback_windows(
+            [dict(start=4, end=6), dict(start=9, end=11)], 15, [], max_window_seconds=10.0
+        )
+        self.assertEqual([w["overlap_seconds"] for w in windows], [3.0, 1.0])
+
+    def test_capped_fallback_float_boundary(self):
+        from src.routing.overlap_detector import build_fallback_windows
+
+        windows = build_fallback_windows(
+            [dict(start=0.1, end=0.30000000000000004), dict(start=0.25, end=0.3)],
+            1.0, [], pad_seconds=0.0, merge_gap=0.0, max_window_seconds=0.1,
+        )
+        self.assertEqual(len(windows), 2)
+        self.assertEqual(windows[0]["start"], 0.1)
+        self.assertEqual(windows[0]["end"], windows[1]["start"])
+        self.assertAlmostEqual(windows[1]["end"], 0.3)
+        for window in windows:
+            self.assertAlmostEqual(window["end"] - window["start"], 0.1)
+        self.assertAlmostEqual(sum(w["overlap_seconds"] for w in windows), 0.25)
+
+    def test_capped_fallback_windows_do_not_overlap(self):
+        from src.routing.overlap_detector import build_fallback_windows
+        for cap in (10.0, 0.5):
+            windows = build_fallback_windows(
+                [dict(start=4, end=6), dict(start=9, end=11)], 15, [], max_window_seconds=cap
+            )
+            self.assertEqual((windows[0]["start"], windows[-1]["end"]), (0, 15))
+            self.assertTrue(all(0 < w["end"] - w["start"] <= cap for w in windows))
+            for left, right in zip(windows, windows[1:]):
+                self.assertEqual(left["end"], right["start"])
+
     def test_build_fallback_windows_merges_and_snaps_to_pause(self):
         words = [
             {"start": 10.0, "end": 10.4, "text": "你"},
