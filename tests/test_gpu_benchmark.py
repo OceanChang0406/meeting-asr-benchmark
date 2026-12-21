@@ -2196,6 +2196,8 @@ class TestP006AOfflinePreflight(unittest.TestCase):
                 fake_docker.write_text(
                     "#!/usr/bin/env bash\n"
                     'case "$1" in\n'
+                    '  info) exit 0 ;;\n'
+                    '  image) exit 0 ;;\n'
                     '  ps) echo "" ;;\n'
                     '  run) echo "fake-cid" ;;\n'
                     f'  inspect) echo "{running}" ;;\n'
@@ -3107,6 +3109,492 @@ else:
                             with ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6]:
                                 gpu_benchmark_main()
                         self.assertFalse(sf.exists())
+
+    def test_c_pre_01_start_vllm_rejects_missing_docker_and_unreachable_daemon(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            hf_dir = td / "hf_should_not_exist"
+
+            # Missing docker CLI -> exit 127 before creating HF_HOME
+            no_docker_bin = td / "no_docker"
+            no_docker_bin.mkdir()
+            for tool in ("bash", "dirname", "mkdir", "grep", "cat"):
+                src = shutil.which(tool)
+                if src:
+                    (no_docker_bin / tool).symlink_to(src)
+            env_missing = {
+                "PATH": str(no_docker_bin),
+                "PYTHON_BIN": sys.executable,
+                "REQUIRE_CUDA": "0",
+                "HF_HOME": str(hf_dir),
+                "VLLM_ENV_CHECK_OUT": str(td / "env_missing.json"),
+            }
+            r_missing = subprocess.run(
+                ["bash", "deploy/cuda/start_vllm_cohere.sh"],
+                cwd=str(REPO_ROOT),
+                env=env_missing,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_missing.returncode, 127)
+            self.assertIn("docker CLI not found", r_missing.stderr)
+            self.assertFalse(hf_dir.exists())
+
+            # Unreachable Docker daemon -> exit 1 before creating HF_HOME or rm/run
+            bad_daemon_bin = td / "bad_daemon"
+            bad_daemon_bin.mkdir()
+            docker_log = td / "docker_calls.log"
+            fake_docker = bad_daemon_bin / "docker"
+            fake_docker.write_text(
+                f"#!/usr/bin/env bash\n"
+                f'echo "$*" >> "{docker_log}"\n'
+                f'if [ "$1" = "info" ]; then exit 1; fi\n'
+                f"exit 99\n",
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+            env_daemon = {
+                "PATH": f"{bad_daemon_bin}:/usr/bin:/bin:/usr/local/bin",
+                "PYTHON_BIN": sys.executable,
+                "REQUIRE_CUDA": "0",
+                "HF_HOME": str(hf_dir),
+                "VLLM_ENV_CHECK_OUT": str(td / "env_daemon.json"),
+            }
+            r_daemon = subprocess.run(
+                ["bash", "deploy/cuda/start_vllm_cohere.sh"],
+                cwd=str(REPO_ROOT),
+                env=env_daemon,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_daemon.returncode, 1)
+            self.assertIn("Docker daemon is unreachable", r_daemon.stderr)
+            self.assertFalse(hf_dir.exists())
+            self.assertEqual(docker_log.read_text(encoding="utf-8").splitlines(), ["info"])
+
+            # C-PRE-R1-02: Existing same-name container -> exit 1, NO rm, NO run, HF_HOME not created
+            for case_name, ps_body in (
+                ("same_name_exists", 'if [ "$1" = "ps" ]; then echo "cohere-asr-vllm"; exit 0; fi'),
+                ("ps_list_fails", 'if [ "$1" = "ps" ]; then exit 1; fi'),
+            ):
+                with self.subTest(case=case_name):
+                    c_bin = td / case_name
+                    c_bin.mkdir()
+                    c_log = td / f"{case_name}.log"
+                    c_docker = c_bin / "docker"
+                    c_docker.write_text(
+                        f"#!/usr/bin/env bash\n"
+                        f'echo "$*" >> "{c_log}"\n'
+                        f'if [ "$1" = "info" ]; then exit 0; fi\n'
+                        f"{ps_body}\n"
+                        f"exit 99\n",
+                        encoding="utf-8",
+                    )
+                    c_docker.chmod(0o755)
+                    res_c = subprocess.run(
+                        ["bash", "deploy/cuda/start_vllm_cohere.sh"],
+                        cwd=str(REPO_ROOT),
+                        env={
+                            "PATH": f"{c_bin}:/usr/bin:/bin:/usr/local/bin",
+                            "PYTHON_BIN": sys.executable,
+                            "REQUIRE_CUDA": "0",
+                            "HF_HOME": str(hf_dir),
+                            "VLLM_ENV_CHECK_OUT": str(td / f"env_{case_name}.json"),
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(res_c.returncode, 1)
+                    self.assertFalse(hf_dir.exists())
+                    logged = c_log.read_text(encoding="utf-8")
+                    self.assertNotIn("rm ", logged)
+                    self.assertNotIn("run ", logged)
+
+            # C-PRE-R1-03: Offline mode rejects missing local image, and passes --pull=never + offline envs when present
+            off_bin = td / "offline_missing_img"
+            off_bin.mkdir()
+            off_log = td / "offline_missing_img.log"
+            off_docker = off_bin / "docker"
+            off_docker.write_text(
+                f"#!/usr/bin/env bash\n"
+                f'echo "$*" >> "{off_log}"\n'
+                f'case "$1" in\n'
+                f"  info) exit 0 ;;\n"
+                f'  ps) echo "" ;;\n'
+                f"  image) exit 1 ;;\n"
+                f"  *) exit 99 ;;\n"
+                f"esac\n",
+                encoding="utf-8",
+            )
+            off_docker.chmod(0o755)
+            r_miss_img = subprocess.run(
+                ["bash", "deploy/cuda/start_vllm_cohere.sh"],
+                cwd=str(REPO_ROOT),
+                env={
+                    "PATH": f"{off_bin}:/usr/bin:/bin:/usr/local/bin",
+                    "PYTHON_BIN": sys.executable,
+                    "REQUIRE_CUDA": "0",
+                    "HF_HUB_OFFLINE": "1",
+                    "HF_HOME": str(hf_dir),
+                    "VLLM_ENV_CHECK_OUT": str(td / "env_miss_img.json"),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_miss_img.returncode, 1)
+            self.assertIn("local image", r_miss_img.stderr)
+            self.assertFalse(hf_dir.exists())
+            self.assertNotIn("run ", off_log.read_text(encoding="utf-8"))
+
+            ok_bin = td / "offline_ok_img"
+            ok_bin.mkdir()
+            ok_log = td / "offline_ok_img.log"
+            names = td / "container_names"
+            names.write_text("smoke1vllm\n", encoding="utf-8")
+            ok_docker = ok_bin / "docker"
+            ok_docker.write_text(
+                f"#!/usr/bin/env bash\n"
+                f'echo "$*" >> "{ok_log}"\n'
+                f'case "$1" in\n'
+                f"  info) exit 0 ;;\n"
+                f'  ps) cat "{names}" ;;\n'
+                f"  image) exit 0 ;;\n"
+                f'  run) echo "$4" >> "{names}"; echo "fake-cid" ;;\n'
+                f'  inspect) echo "true" ;;\n'
+                f"  *) exit 0 ;;\n"
+                f"esac\n",
+                encoding="utf-8",
+            )
+            ok_docker.chmod(0o755)
+            fake_curl = ok_bin / "curl"
+            fake_curl.write_text(
+                '#!/usr/bin/env bash\n'
+                'if [[ "$*" == *"/v1/models"* ]]; then echo \'{"data":[{"id":"cohere"}]}\'; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_curl.chmod(0o755)
+            ok_hf = td / "hf_ok"
+
+            def launch(name: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", "deploy/cuda/start_vllm_cohere.sh"],
+                    cwd=str(REPO_ROOT),
+                    env={
+                        "PATH": f"{ok_bin}:/usr/bin:/bin:/usr/local/bin",
+                        "PYTHON_BIN": sys.executable,
+                        "REQUIRE_CUDA": "0",
+                        "HF_HUB_OFFLINE": "1",
+                        "HF_HOME": str(ok_hf),
+                        "VLLM_CONTAINER_NAME": name,
+                        "VLLM_ENV_CHECK_OUT": str(td / "env_ok_img.json"),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            # A dot in a container name is literal. Stopped names persist across slices.
+            r_ok_off = launch("smoke.vllm")
+            self.assertEqual(r_ok_off.returncode, 0, msg=r_ok_off.stderr + r_ok_off.stdout)
+            ok_run_line = next(line for line in ok_log.read_text(encoding="utf-8").splitlines() if line.startswith("run "))
+            self.assertIn("--pull=never", ok_run_line)
+            self.assertIn("-e HF_HUB_OFFLINE=1", ok_run_line)
+            self.assertIn("-e TRANSFORMERS_OFFLINE=1", ok_run_line)
+            self.assertIn(f"-v {ok_hf}:/root/.cache/huggingface", ok_run_line)
+            self.assertEqual(launch("smoke.vllm").returncode, 1)
+            second = launch("short.vllm")
+            self.assertEqual(second.returncode, 0, msg=second.stderr)
+            self.assertEqual(names.read_text().splitlines(), ["smoke1vllm", "smoke.vllm", "short.vllm"])
+            self.assertFalse(any(line.startswith("rm ") for line in ok_log.read_text().splitlines()))
+
+    def test_c_pre_02_offline_missing_cache_fails_without_online_fallback(self):
+        from src.asr.cohere_vllm import load_cohere_transformers_cuda
+
+        calls: list[bool] = []
+
+        class _FakeAutoProcessor:
+            @classmethod
+            def from_pretrained(cls, repo, *, local_files_only=False, **kwargs):
+                calls.append(bool(local_files_only))
+                raise FileNotFoundError("offline cache miss")
+
+        class _FakeTorch:
+            bfloat16 = "bfloat16"
+            float16 = "float16"
+            float32 = "float32"
+
+            class cuda:
+                @staticmethod
+                def is_available():
+                    return True
+
+        from types import SimpleNamespace
+        fake_transformers = SimpleNamespace(
+            AutoModelForSpeechSeq2Seq=object,
+            AutoProcessor=_FakeAutoProcessor,
+            CohereAsrV2ForConditionalGeneration=object,
+        )
+        with patch.dict(sys.modules, {"torch": _FakeTorch, "transformers": fake_transformers}):
+            with self.assertRaises(FileNotFoundError):
+                load_cohere_transformers_cuda("CohereLabs/cohere-transcribe-2.0", local_files_only=True)
+        # Never silently retried online (local_files_only=False)
+        self.assertEqual(calls, [True])
+
+    def test_c_pre_03_single_request_12_group_matrix(self):
+        helpers = self._extract_runbook_helpers()
+        slices = ("smoke_45s", "short_4m", "overlap_3m", "medium_25m")
+        backends = ("cohere-nano-cuda-senko", "cohere-2b-cuda-senko", "cohere-2b-vllm-senko")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sim = Path(tmpdir) / "sim"
+            (sim / "data" / "public" / "aishell4" / "audio").mkdir(parents=True)
+            (sim / "data" / "public" / "aishell4" / "gt").mkdir(parents=True)
+            for s in slices:
+                _write_tone_wav(sim / "data" / "public" / "aishell4" / "audio" / f"{s}.wav", seconds=1.0)
+                _write_synthetic_gt(sim / "data" / "public" / "aishell4" / "gt" / f"{s}_gt.json", seconds=1.0)
+            (sim / "configs").symlink_to(REPO_ROOT / "configs", target_is_directory=True)
+            out_dir = sim / "out"
+            out_dir.mkdir()
+            calls_log = sim / "calls.jsonl"
+            stub_bin = sim / "bin"
+            stub_bin.mkdir()
+            stub_py = stub_bin / "python"
+            stub_py.write_text(
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args and args[0] == "-":
+    gdir = Path(args[1])
+    print("complete" if (gdir / ".mock_done").exists() else "absent")
+elif args and args[0] == "scripts/gpu_benchmark.py":
+    out_p = Path(args[args.index("--out") + 1])
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    (out_p.parent / ".mock_done").write_text("ok", encoding="utf-8")
+    with Path({str(calls_log)!r}).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args[1:]) + "\\n")
+elif args and args[0] == "scripts/score.py":
+    pass
+else:
+    raise SystemExit(f"unexpected: {{args!r}}")
+""",
+                encoding="utf-8",
+            )
+            stub_py.chmod(0o755)
+            cmds = "\n".join(f"run_p006c_single {b} {s}" for s in slices for b in backends)
+            env = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}", "OUT": str(out_dir)}
+            res = subprocess.run(
+                ["bash", "-c", f"set -eu\n{helpers}\n{cmds}"],
+                cwd=str(sim),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            rows = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(rows), 12)
+            out_paths = [r[r.index("--out") + 1] for r in rows]
+            self.assertEqual(len(set(out_paths)), 12)
+            for idx, r in enumerate(rows):
+                exp_slice = slices[idx // 3]
+                exp_backend = backends[idx % 3]
+                self.assertEqual(r[r.index("--backend") + 1], exp_backend)
+                self.assertIn(f"{exp_slice}.wav", r[r.index("--audio") + 1])
+                self.assertIn("--no-cohere-guard", r)
+                self.assertEqual(r[r.index("--senko-device") + 1], "cuda")
+                self.assertEqual(r[r.index("--warmup-runs") + 1], "1")
+                self.assertEqual(r[r.index("--measure-runs") + 1], "1")
+                self.assertIn("--save-predictions", r)
+
+    def test_c_pre_04_concurrency_probe_8_and_full_16_matrix(self):
+        helpers = self._extract_runbook_helpers()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sim = Path(tmpdir) / "sim"
+            (sim / "data" / "public" / "aishell4" / "audio").mkdir(parents=True)
+            (sim / "data" / "public" / "aishell4" / "gt").mkdir(parents=True)
+            for s in ("smoke_45s", "short_4m"):
+                _write_tone_wav(sim / "data" / "public" / "aishell4" / "audio" / f"{s}.wav", seconds=1.0)
+                _write_synthetic_gt(sim / "data" / "public" / "aishell4" / "gt" / f"{s}_gt.json", seconds=1.0)
+            (sim / "configs").symlink_to(REPO_ROOT / "configs", target_is_directory=True)
+            out_dir = sim / "out"
+            out_dir.mkdir()
+            calls_log = sim / "calls.jsonl"
+            stub_bin = sim / "bin"
+            stub_bin.mkdir()
+            stub_py = stub_bin / "python"
+            stub_py.write_text(
+                f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args and args[0] == "-":
+    gdir = Path(args[1])
+    print("complete" if (gdir / ".mock_done").exists() else "absent")
+elif args and args[0] == "scripts/gpu_benchmark.py":
+    out_p = Path(args[args.index("--out") + 1])
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    (out_p.parent / ".mock_done").write_text("ok", encoding="utf-8")
+    with Path({str(calls_log)!r}).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args[1:]) + "\\n")
+else:
+    raise SystemExit(f"unexpected: {{args!r}}")
+""",
+                encoding="utf-8",
+            )
+            stub_py.chmod(0o755)
+            lines = []
+            for mode in ("asr-only", "end-to-end"):
+                for lvl, req in ((1, 2), (4, 8), (8, 16), (16, 32)):
+                    lines.append(f"run_p006c_level probe smoke_45s {mode} {lvl} {req} 12.0")
+            for s in ("smoke_45s", "short_4m"):
+                for mode in ("asr-only", "end-to-end"):
+                    for lvl, req in ((1, 32), (4, 32), (8, 32), (16, 64)):
+                        lines.append(f"run_p006c_level full {s} {mode} {lvl} {req} 12.0")
+            env = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}", "OUT": str(out_dir)}
+            res = subprocess.run(
+                ["bash", "-c", f"set -eu\n{helpers}\n" + "\n".join(lines)],
+                cwd=str(sim),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            rows = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(rows), 24)
+            out_paths = [r[r.index("--out") + 1] for r in rows]
+            self.assertEqual(len(set(out_paths)), 24)
+            probe_rows = rows[:8]
+            full_rows = rows[8:]
+            self.assertEqual(sum(int(r[r.index("--requests-per-level") + 1]) for r in probe_rows), 116)
+            self.assertEqual(sum(int(r[r.index("--requests-per-level") + 1]) for r in full_rows), 640)
+            for r in rows:
+                self.assertEqual(r[r.index("--backend") + 1], "cohere-2b-vllm-senko")
+
+    def test_c_pre_05_stop_loss_halts_escalation_and_verifies_archive_sha256(self):
+        import hashlib
+        import tarfile
+
+        helpers = self._extract_runbook_helpers()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sim = Path(tmpdir) / "sim"
+            (sim / "data" / "public" / "aishell4" / "audio").mkdir(parents=True)
+            (sim / "data" / "public" / "aishell4" / "gt").mkdir(parents=True)
+            _write_tone_wav(sim / "data" / "public" / "aishell4" / "audio" / "smoke_45s.wav", seconds=1.0)
+            _write_synthetic_gt(sim / "data" / "public" / "aishell4" / "gt" / "smoke_45s_gt.json", seconds=1.0)
+            (sim / "configs").symlink_to(REPO_ROOT / "configs", target_is_directory=True)
+            out_dir = sim / "out"
+            out_dir.mkdir()
+            calls_log = sim / "calls.log"
+            stub_bin = sim / "bin"
+            stub_bin.mkdir()
+            stub_py = stub_bin / "python"
+            stub_py.write_text(
+                f"""#!{sys.executable}
+import contextlib, io, sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+REPO = Path({str(REPO_ROOT)!r})
+CALLS = Path({str(calls_log)!r})
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests"))
+
+args = sys.argv[1:]
+if args and args[0] == "-":
+    code = sys.stdin.read()
+    sys.argv = args
+    exec(compile(code, "<runbook_helper>", "exec"), {{"__name__": "__main__"}})
+elif args and args[0] == "scripts/gpu_benchmark.py":
+    level = int(args[args.index("--concurrency") + 1])
+    with CALLS.open("a", encoding="utf-8") as fh:
+        fh.write(f"bench c{{level}}\\n")
+    import scripts.gpu_benchmark as g
+    import test_gpu_benchmark as t
+    def fake_http(*_a, **_kw):
+        if level == 4:
+            # First two calls are warmup + single measured run (succeed); concurrency requests fail
+            fake_http.n += 1
+            if fake_http.n > 2:
+                raise RuntimeError("mock c4 failure")
+        return dict(text="hi", words=[dict(text="hi", start=0.1, end=0.4)], asr_non_punct_chars=2, alignment_fallbacks=[], asr_seconds=0.01)
+    fake_http.n = 0
+    with (
+        patch.object(g, "transcribe_cohere_vllm_http", side_effect=fake_http),
+        patch.object(g, "load_senko_diarizer", return_value=(SimpleNamespace(device="cuda"), "cuda", 0.05)),
+        patch.object(g, "run_senko_diarization", return_value=dict(diarization_seconds=0.01, selected_turns=[dict(start=0.0, end=1.0, speaker="S0")], senko_version="0.1.0")),
+        patch.object(g, "GpuTelemetryMonitor", t._NoTelemetry),
+        patch.object(g, "_read_cuda_peak_vram", return_value=(None, None)),
+        patch.object(sys, "argv", ["gpu_benchmark.py", *args[1:]]),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        g.main()
+else:
+    raise SystemExit(f"unexpected: {{args!r}}")
+""",
+                encoding="utf-8",
+            )
+            stub_py.chmod(0o755)
+            env = {**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}", "OUT": str(out_dir)}
+
+            # C-PRE-R1-01: real helper + real CLI; c1 passes, c4 all-failed returns non-zero ON FIRST CALL, c8 never runs
+            res = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f"set -eu\n{helpers}\n"
+                    "run_p006c_level probe smoke_45s asr-only 1 2 12.0\n"
+                    "run_p006c_level probe smoke_45s asr-only 4 8 12.0\n"
+                    "run_p006c_level probe smoke_45s asr-only 8 16 12.0\n",
+                ],
+                cwd=str(sim),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("post-run validation failed", res.stderr)
+            calls = calls_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(calls, ["bench c1", "bench c4"])
+            self.assertNotIn("bench c8", calls)
+
+            c4_sum = out_dir / "conc_probe_smoke_45s_asr-only_c4" / "summary.json"
+            c4_data = json.loads(c4_sum.read_text(encoding="utf-8"))
+            c4_row = c4_data["concurrency_sweep"]["asr-only"][0]
+            self.assertEqual((c4_row["succeeded"], c4_row["failed"]), (0, 8))
+            c4_bytes = c4_sum.read_bytes()
+
+            # Replaying c4 refuses to overwrite and does not call benchmark again
+            res_replay = subprocess.run(
+                ["bash", "-c", f"set -eu\n{helpers}\nrun_p006c_level probe smoke_45s asr-only 4 8 12.0\n"],
+                cwd=str(sim),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_replay.returncode, 0)
+            self.assertIn("STOP broken", res_replay.stderr)
+            self.assertEqual(c4_sum.read_bytes(), c4_bytes)
+            self.assertEqual(calls_log.read_text(encoding="utf-8").splitlines(), ["bench c1", "bench c4"])
+
+            # Pack completed c1 results, verify SHA-256 on retrieval, reject tampered archive
+            archive = sim / "p006c_partial.tar.gz"
+            with tarfile.open(archive, "w:gz") as tf:
+                tf.add(out_dir / "conc_probe_smoke_45s_asr-only_c1", arcname="conc_probe_smoke_45s_asr-only_c1")
+            expected_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+            retrieved = sim / "retrieved.tar.gz"
+            shutil.copy2(archive, retrieved)
+            self.assertEqual(hashlib.sha256(retrieved.read_bytes()).hexdigest(), expected_sha)
+            retrieved.write_bytes(retrieved.read_bytes() + b"\x00")
+            self.assertNotEqual(hashlib.sha256(retrieved.read_bytes()).hexdigest(), expected_sha)
 
 
 if __name__ == "__main__":

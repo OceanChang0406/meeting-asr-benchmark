@@ -205,8 +205,8 @@ Use this shared guarded runner for **all** `P-006B` and `P-006C` invocations. It
 run_guarded_group() {
   local dir="$1" backend="$2" audio_path="$3" runs_csv="$4" req_preds="$5" modes_csv="$6" levels_csv="$7"
   shift 7
-  local status
-  status="$(python - "$dir" "$backend" "$audio_path" "$runs_csv" "$req_preds" "$modes_csv" "$levels_csv" -- "$@" <<'PY'
+  _check_group_status() {
+    python - "$dir" "$backend" "$audio_path" "$runs_csv" "$req_preds" "$modes_csv" "$levels_csv" -- "$@" <<'PY'
 import hashlib, sys
 from pathlib import Path
 from scripts.gpu_benchmark import expected_config_for_argv, group_status
@@ -251,7 +251,9 @@ if state == "broken":
         print(f"broken: {r}", file=sys.stderr)
 print(state)
 PY
-)" || return 1
+  }
+  local status post_status
+  status="$(_check_group_status "$@")" || return 1
   case "$status" in
     complete)
       echo "SKIP complete: $dir"
@@ -263,7 +265,12 @@ PY
       ;;
     absent)
       mkdir -p "$dir"
-      python scripts/gpu_benchmark.py "$@"
+      python scripts/gpu_benchmark.py "$@" || return $?
+      post_status="$(_check_group_status "$@")" || return 1
+      if [ "$post_status" != "complete" ]; then
+        echo "STOP post-run validation failed (preserving evidence): $dir" >&2
+        return 1
+      fi
       ;;
     *)
       echo "STOP unexpected status '$status': $dir" >&2
@@ -414,12 +421,53 @@ Use `run_p006b_group` with the approved clean deploy bundle, verify `manifest.js
 | `medium_25m` | 2B ON (`46`), 2B ON (`16`) | `1 / 3` |
 | `long_60m_synthetic` *(stress_test_only)* | 2B ON (`16`), Nano ON (`16`), alternating order | `0 / 1` (extend to `3` if quota permits) |
 
-#### `P-006C` · GPUTW RTX 3090 Single-Request & Per-Level Concurrency (Suggested Caps: 30 / 20 / 60 min; 150 min total)
+#### `P-006C` · GPUTW RTX 3090 Pre-Rental Contract & Runbook (**LOCKED** Until User Authorization)
 
-1. **Single-request comparison** (Guard OFF, `--senko-device cuda`, same card, in order `smoke_45s` → `short_4m` → `overlap_3m` → `medium_25m`): run `run_p006c_single` for `cohere-nano-cuda-senko`, `cohere-2b-cuda-senko`, and `cohere-2b-vllm-senko` (saves predictions and scores each run against GT with `scripts/score.py`).
-2. **Per-level `vLLM` concurrency** (only `cohere-2b-vllm-senko`; run a `probe` tag before `full` sweeps of `smoke_45s` and `short_4m`): run **one mode and one level per CLI invocation** via `run_p006c_level` (32/32/32/64 requests per mode = 320 requests/slice).
+> **Status**: `P-006C` GPU execution is **LOCKED**. Only offline preparation and mock drills (`C-PRE`) are authorized. Do **not** rent instances, pull images, download weights, or run live `vLLM` / shutdown commands until explicit user approval.
 
-* **Stop conditions**: stop escalating concurrency immediately on OOM, sustained request errors, empty/invalid outputs on non-silent audio, throughput saturation, or time cap. Preserve all logs/JSONs before shutdown and verify download checksums before deleting any instance.
+##### 1. Container & Service Launch (`C-PRE-01`)
+* **Docker-in-Docker status**: Unverified on GPUTW until live host check. Do **not** assume a rented container has a Docker daemon.
+* **Fail-fast guards**: `deploy/cuda/start_vllm_cohere.sh` exits before creating `HF_HOME` or starting a container if the Docker CLI is missing (127), the daemon or container list is unavailable (1), or the exact name is already in use (1). The launcher never removes existing containers.
+* **Direct-launch prerequisite (pending live verification)**: If Docker is unavailable inside the rented host, launch `vllm serve` directly inside a prebuilt vLLM image using the same model (`CohereLabs/cohere-transcribe-2.0-vllm`), served name (`cohere`), loopback host (`127.0.0.1`), port (`8000`), and `/health` + `/v1/models` readiness checks (no second deployment system).
+* **No auto-shutdown in segmented flow**: Do **not** wrap segmented `P-006C` invocations in `deploy/cuda/run_gputw_benchmark.sh` with `AUTO_SHUTDOWN=1`. Keep instance lifecycle manual until archives are retrieved and SHA-256 verified.
+
+##### 2. Models, Cache & Inputs (`C-PRE-02`)
+Separate **pre-staging** (populating cache & verifying slices once) from **formal offline execution** (`HF_HUB_OFFLINE=1` + `--no-allow-online`, zero silent downloads or CPU downgrade):
+
+| Backend | Required Weights / Tokenizers | Cache Root / Mount | Device Check |
+|---|---|---|---|
+| `cohere-nano-cuda-senko` | `CohereLabs/cohere-transcribe-2.0-nano` (incl. `alignment_tokenizer/`) + Senko | `${HF_HOME:-/vault/hf_cache}` | ASR `cuda:*` & Senko `cuda` |
+| `cohere-2b-cuda-senko` | `CohereLabs/cohere-transcribe-2.0` (incl. `alignment_tokenizer/`) + Senko | `${HF_HOME:-/vault/hf_cache}` | ASR `cuda:*` & Senko `cuda` |
+| `cohere-2b-vllm-senko` | `CohereLabs/cohere-transcribe-2.0-vllm` (server) + Senko (local) | `${HF_HOME:-/vault/hf_cache}` | Local Senko `cuda` (remote ASR) |
+
+* **Shared offline boundary**: Separate **pre-staging** (online preparation of image/weights/slices) from **formal offline execution**. Export the shared cache root before starting either Transformers or `vLLM` so both use the exact same directory: `export HF_HOME="${HF_HOME:-/vault/hf_cache}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 VLLM_OFFLINE=1`. In offline mode, `deploy/cuda/start_vllm_cohere.sh` verifies the local image exists (refuses to pull), passes `--pull=never`, `-e HF_HUB_OFFLINE=1`, and `-e TRANSFORMERS_OFFLINE=1` to `docker run`, and mounts `-v "${HF_HOME}:/root/.cache/huggingface"`; client calls retain `--no-allow-online`.
+* **Offline `alignment_tokenizer/` caveat**: In `P-006B` logs, offline loading recorded a lookup failure (`LocalEntryNotFoundError`) and `alignment_tokenizer` fallback to the repository root, without establishing a single root cause. Verify offline loading on the target image before starting formal timing. If online mode is ever needed, stop, obtain approval, and pin `cache_before.json` / `cache_after.json` hashes.
+* **Input gate**: Verify `smoke_45s`, `short_4m`, `overlap_3m`, and `medium_25m` WAV/GT pairs against `data/public/aishell4/manifest.json` before starting. Non-silent Chinese outputs that are empty or carry invalid/whitespace word timestamps are rejected as failures.
+
+##### 3. Single-Request Comparison — 12 Groups (`C-PRE-03`)
+Guard **OFF**, `--senko-device cuda`, warmup `1` / measured `1`, same card, **slice-outer order** (`12` distinct directories: `$OUT/single_<backend>_<slice>/summary.json` + `summary.run1.json` + `summary.run1.score.json` via `run_p006c_single`):
+* Outer loop: `smoke_45s` → `short_4m` → `overlap_3m` → `medium_25m`.
+* Within each slice (release VRAM between every process so `vLLM` and Transformers never contend on 24 GB RTX 3090):
+  1. `cohere-nano-cuda-senko` → process exits, confirm VRAM released.
+  2. `cohere-2b-cuda-senko` → process exits, confirm VRAM released.
+  3. Start `vLLM` and run `cohere-2b-vllm-senko`. For Docker, export a fresh `VLLM_CONTAINER_NAME` for each slice and retry (e.g. `smoke.vllm` then `short.vllm`). Stopped containers retain their names. Use that same exported name and a separate `RESULT_DIR` for each launch when [recording server provenance](#server-side-provenance-capture-a-02).
+  4. After saving the results and server records, stop only the service you launched for this slice. Confirm VRAM and the port are free before the next slice. Keep the last service running after `medium_25m` for the concurrency sweeps and associate those results with its server records.
+
+##### 4. Per-Level `vLLM` Concurrency Matrix (`C-PRE-04`)
+Only `cohere-2b-vllm-senko`; **one mode and one level per CLI invocation** via `run_p006c_level` (separate `probe` vs `full` directories; warmup & single-request runs excluded from counts):
+
+| Phase | Slices | Modes | Levels | Requests / Level | Total Groups | Total Requests |
+|---|---|---|---|---|---:|---:|
+| `probe` | `smoke_45s` | `asr-only`, `end-to-end` *(single Senko worker)* | `1 / 4 / 8 / 16` | `2 / 8 / 16 / 32` | **8** | **116** |
+| `full` | `smoke_45s`, `short_4m` | `asr-only`, `end-to-end` *(single Senko worker)* | `1 / 4 / 8 / 16` | `32 / 32 / 32 / 64` | **16** | **640** |
+
+* P99 latency is diagnostic only at small sample sizes. Accuracy (CER / cpCER / DER) comes exclusively from GT-scored single-request runs (`scripts/score.py`).
+
+##### 5. Time Caps, Stop-Loss, Retrieval & Pricing (`C-PRE-05`)
+* **Suggested time budget (150 min total cap including wait & troubleshooting)**: Setup `30 min` → Single-request `20 min` → Probe + Full concurrency `60 min` → Archive & retrieval `15 min` (reserve retrieval window; stop launching new groups before cap).
+* **Manual checkpoints**: Verify the environment and inputs, then review each single-request slice before proceeding. After **every level** of both `probe` and `full`, check failed requests (including partial failures), output validity, queue wait, throughput, VRAM and remaining time before increasing load. A zero exit code alone does not authorize escalation. Completed groups skip cleanly via `run_guarded_group` / `score_guarded_runs`.
+* **Stop-escalation conditions**: Stop immediately on OOM, sustained request errors, empty/invalid outputs on non-silent audio, throughput saturation with rising queue wait, or time cap. Pack completed results, compute SHA-256 on both remote and local, and verify checksums before releasing any instance (tampered archives fail verification).
+* **Pricing example**: Rate comes from actual rental quote at execution time. As an arithmetic example only, `NT$12/hr` × `150 min` = `NT$30` gross bill (including startup, idle, and troubleshooting). Unit cost (`cost_per_audio_hour`) is `null` when succeeded throughput is `0` or hourly cost is unset. Never report mock/example figures as live hardware measurements.
 
 ### Cost & Summary Table Contract (A-05)
 
