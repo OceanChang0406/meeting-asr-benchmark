@@ -67,16 +67,17 @@ ASR/
 │   ├── alignment/                  # aligner.py
 │   ├── routing/                    # overlap_detector.py, hybrid_router.py
 │   ├── pipeline/                   # fast.py, hybrid.py
-│   └── eval/                       # metrics.py, attribution.py, aishell4.py, provenance.py
+│   └── eval/                       # metrics.py, attribution.py, baseline_audit.py, aishell4.py, provenance.py
 ├── scripts/
 │   ├── benchmark.py                # Unified Apple M4 / CUDA / vLLM CLI + YAML overrides
 │   ├── attribute_errors.py          # Edit-path error attribution per time region (diagnostic, counts only)
+│   ├── audit_m4_baseline.py        # Offline rescoring, Guard comparisons and speaker diagnostics
 │   ├── gpu_benchmark.py            # Persistent cold/warm GPU harness, concurrency telemetry & provenance
 │   ├── export_deploy_bundle.py     # Tracked-intersection clean tarball exporter (strips UID/GID & symlinks)
 │   ├── prepare_aishell4.py         # Reproducible AISHELL-4 downloader & slicer
 │   ├── build_gt_reviewer.py        # Standalone HTML audio review & Ground Truth exporter
 │   └── score.py                    # CER / cpCER / interval-intersection DER scorer
-└── tests/                          # 239 offline unit & mock tests across 9 modules
+└── tests/                          # 253 offline unit & mock tests across 10 modules
 ```
 
 ---
@@ -99,7 +100,9 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-Expected: **239 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
+Expected: **253 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
+
+Already have M4 prediction JSON files? The [offline baseline audit](docs/experiments.md#offline-m4-baseline-audit) rescores them, compares Guard runs and checks attribution for speakers with little total speech using only the CPU.
 
 ### 3. Reproduce Public `AISHELL-4` Pipeline & Check Environment
 

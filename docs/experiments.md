@@ -41,6 +41,23 @@ for slice in smoke_45s short_4m overlap_3m medium_25m long_60m_synthetic; do
 done
 ```
 
+### Offline M4 baseline audit
+
+Run this from the repository root after the M4 loop above. Keep its `out` variable or set it to the directory containing your saved benchmark JSON files. The [audit CLI](../scripts/audit_m4_baseline.py) uses the local WAV and GT files listed in the manifest. It runs on CPU without loading a model.
+
+```bash
+: "${out:?Set out to your M4 prediction directory}"
+audit="$(mktemp -d)"
+.venv/bin/python -B scripts/audit_m4_baseline.py all \
+  --manifest data/public/aishell4/manifest.json --data-root . \
+  --results-dir "$out" --out-dir "$audit" --write-sha256sums
+(cd "$audit" && shasum -a 256 -c SHA256SUMS.txt)
+```
+
+Use a new or empty output directory each time. The CLI rejects a symlink as the output directory and requires a finite, nonnegative DER collar. Check `a01_inventory.md` for missing or invalid inputs before interpreting `a02_rescore.md`. The audit scans the top level of the results directory and compares eligible adjacent `*.score.json` files with new scores. See [scoring caveats](benchmarks.md#reading-the-results) before interpreting changes in cpCER. The speaker report (`a04_speakers.md`) defaults to `cohere-2b-senko` and groups speakers by their total reference speech time in each clip. The reuse metadata (`a06_reuse_metadata.json`) describes the inputs. Keep reports local because they can include paths and speaker labels.
+
+For a smoke check, add `--slices smoke_45s` to the Python command. For paired Guard results, add `--off-dir "$off" --on-batch "primary=$on"` after setting `off` and `on` to separate prediction directories. Use `--confirm-batch "repeat=$repeat"` for a confirmation run. Give each batch a unique label, ignoring case. The optional `a03_guard.md` distinguishes confirmations from independent pairs.
+
 ### Opt-in repetition guard for the MLX and CUDA Cohere backends
 
 `mlx-audio` (max 35 s chunks, 1024-token budget) and Hugging Face Transformers CUDA (`max_length=512`, `DEFAULT_CUDA_CHUNK_BATCH_SIZE = 16` micro-batches) decode greedily per chunk. On rare chunks the decoder falls into a repetition loop: one character until the budget is exhausted, or a short phrase many times in a row. An exhausted budget and the CTC fallback do not always occur together. `--cohere-guard` (supported on both `scripts/benchmark.py` and `scripts/gpu_benchmark.py` for MLX and `cohere-*-cuda-senko` backends) re-runs only such chunks, with the same model and decode settings, as two sample-exact halves that together cover the chunk. A chunk is replaced only when both halves and the joined result pass every check: the words carry the ASR text, the timestamps stay inside the window, neither half nor the joined text shows a strong repetition or two auxiliary signals, and the window stayed within its time budget. Otherwise the original chunk is kept and flagged for review. Nothing is truncated or deleted.

@@ -6,6 +6,8 @@ On the 25-minute meeting on M4, 2B made 297 fewer character edits than Nano, at 
 
 ## Reading the results
 
+To compare saved M4 predictions under the current scorer, follow the [offline audit instructions](experiments.md#offline-m4-baseline-audit). The original tables remain unchanged. See the [rescoring results](#offline-rescoring-of-saved-m4-predictions) for the differences.
+
 - Apple M4, 32 GB unified memory. Each row represents one process and one run. Setup is reported separately. Process time excludes setup and scoring. RTF is processing seconds divided by audio seconds. Peak RSS measures process memory.
 - CER counts character edits relative to reference characters. cpCER groups text by speaker and minimizes edits over speaker assignments. DER measures missed speech, false alarms and speaker confusion relative to reference speech time. Both a ±0.25 s boundary collar and strict scoring without a collar are shown. Lower is better for all four error rates.
 - In the current `scripts/score.py`, `compute_cpcer` counts each normalized character of unassigned speech (`speaker=None`, excluding non-speech events) as a mandatory insertion and excludes it from speaker matching. The M4, P-003B, P-004 and P-006B tables retain their original cpCER scores from the previous scorer, so compare new scores directly only when both runs have no unassigned speech (`unassigned_words == 0` or `unassigned_speech_segments == 0`, as applicable) or after rescoring the original prediction JSON with the current scorer.
@@ -66,6 +68,18 @@ Two sessions are concatenated and speaker labels are scoped to each session. The
 | `cohere-nano-senko` | 1.91 | 61.31 | 0.0170 | 4.81 | 12/10 | 23.05% | 41.87% | 16.99% | 23.55% |
 
 Both runs completed. Peak MLX memory was 0.85 GiB for Nano and 2.40 GiB for 2B. The 2B run used alignment fallback once. Nano processed audio at 58.7× real time and 2B at 26.7×. The 2B run had fewer substitutions (1,404 vs 2,092) but more insertions (1,259 vs 433). These counts do not identify the cause of insertions; the [repetition guard](#repetition-guard-opt-in) section locates 827 of the 2B insertions in one chunk. Both retained all ASR characters through alignment, which does not imply zero recognition errors.
+
+## Offline rescoring of saved M4 predictions
+
+We rescored the same 15 unguarded predictions with the [current scorer](../scripts/score.py). Of the 14 with a saved score report, 11 had identical cpCER and three changed. For the 45-second clip only the published precision was available for comparison. The new cpCER of 0.483871 agrees with the published 48.39%.
+
+| Slice | Backend | Original cpCER (ratio) | Current cpCER (ratio) | Additional insertion edits |
+|---|---|---:|---:|---:|
+| `medium_25m` | `cohere-nano-senko` | 0.327673 | 0.327846 | 1 |
+| `long_60m_synthetic` | `cohere-nano-senko` | 0.418713 | 0.418963 | 4 |
+| `long_60m_synthetic` | `cohere-2b-senko` | 0.433487 | 0.433549 | 1 |
+
+Each extra edit corresponds to one unassigned speech character. Speaker mappings stayed the same in these three comparisons. This audit used saved predictions and provides no new inference timings.
 
 ## Repetition guard (opt-in)
 
@@ -223,7 +237,7 @@ W/M counts warmups and measurements. Load is `model_load_seconds` once per group
 
 | Target / Suite | Verified | Not Yet Executed |
 |---|---|---|
-| Full offline unit & mock suite (`239` tests) | **239/239 Pass** (repo root & `/tmp`) | — |
+| Full offline unit & mock suite (10 modules) | **253/253 Pass** (repo root & `/tmp`) | — |
 | Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** + **L4 `overlap_3m`, `short_4m`, `medium_25m`, `long_60m_synthetic`** | — |
 | `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; the L4 rebuild reproduced the published manifest for all five slices | — |
 | CUDA Transformers (`cohere-*-cuda-senko`) on **NVIDIA L4** | **5 AISHELL-4 slices verified on live L4** (`18` unguarded runs across 3 short slices + `--cohere-guard` & `micro-batch 16` runs through `60m`) plus [10 P-006B groups](#p-006b-l4-regression) | Multi-run warm stats on `60m`; GPUTW RTX 3090 / RTX 5090 hardware runs |

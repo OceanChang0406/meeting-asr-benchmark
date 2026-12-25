@@ -13,14 +13,15 @@ src/
 ├── alignment/    # aligner.py
 ├── routing/      # overlap_detector.py, hybrid_router.py
 ├── pipeline/     # fast.py, hybrid.py
-└── eval/         # metrics.py, attribution.py, aishell4.py, provenance.py
+└── eval/         # metrics.py, attribution.py, baseline_audit.py, aishell4.py, provenance.py
 deploy/cuda/      # Dockerfile, README.md, check_env.py, write_provenance.py, colab_l4_benchmark.ipynb, start_vllm_cohere.sh, run_gputw_benchmark.sh
-scripts/          # benchmark.py, attribute_errors.py, gpu_benchmark.py, export_deploy_bundle.py, prepare_aishell4.py, build_gt_reviewer.py, score.py
+scripts/          # benchmark.py, attribute_errors.py, audit_m4_baseline.py, gpu_benchmark.py, export_deploy_bundle.py, prepare_aishell4.py, build_gt_reviewer.py, score.py
 ```
 
 ## Milestone 4 Additions
 
 - **`deploy/cuda/check_env.py`**: Inspects Torch CUDA availability, compute capability (including `sm_120` Blackwell compatibility checks), VRAM, `nvidia-smi`, package versions, and `HF_HOME` readiness. Supports `--require-cuda` and `--require-gpu NAME` (GPU model) to fail fast while always writing diagnostic JSON first, which also records the Python version and the commit of git-installed packages.
+- **[`scripts/audit_m4_baseline.py`](experiments.md#offline-m4-baseline-audit)** uses `src/eval/baseline_audit.py` to check manifest hashes, pair Guard predictions and diagnose speaker attribution. It calls `scripts/score.py` for new scores and keeps the input predictions and adjacent scores intact.
 - **`deploy/cuda/Dockerfile` & `.dockerignore`**: Builds a Python 3.12 runtime on CUDA 13.2.0 (Ubuntu 24.04) with `build-essential` and `uv sync --frozen --extra cuda --no-dev`. Git installs of Transformers and `senko @ git+...` use constraints for Torch 2.15.0 and `huggingface-hub` 2.7.0. When generating container provenance, `write_provenance.py` records `bundle_content_sha256` and `bundle_file_count`. `.dockerignore` uses a default-deny (`*`) allowlist matching audited public files plus `.env.example`, `manifest.json`, and optional `.bundle_version.json` / `GIT_COMMIT` provenance.
 - **`scripts/export_deploy_bundle.py`**: Intersects Git-tracked paths (`git ls-files -z`) with an audited public allowlist shared with `src/eval/provenance.py`, rejects symlinks below the repository root (including symlinked parent directories within the repository), strips `uid/gid/uname/gname` from tar headers, and embeds `.bundle_version.json` (`git_commit`, `git_dirty`, `bundle_content_sha256`, `bundle_file_count`, `exported_at_utc`). Fails closed outside Git repositories.
 - **`src/asr/cohere_vllm.py`**: Hosts the Transformers CUDA (`Cohere 2B` / `Nano`) and OpenAI-compatible vLLM HTTP adapters. Automatically micro-batches long inputs (`DEFAULT_CUDA_CHUNK_BATCH_SIZE = 16`, configurable via `--max-chunks-per-batch`) to avoid cuDNN 32-bit `F.conv2d` index overflows on hour-long audio while cutting peak VRAM, resolves 40-character Hugging Face cache snapshot commits via `snapshot_download(..., local_files_only=True)` when `model.config._commit_hash` is `None`, and supports opt-in `--cohere-guard` sample-exact half re-runs with strict timestamp preservation so invalid rerun timestamps are rejected instead of clamped.

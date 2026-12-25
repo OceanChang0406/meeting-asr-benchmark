@@ -48,6 +48,7 @@ docs/*
 scripts/*
 !scripts/benchmark.py
 !scripts/attribute_errors.py
+!scripts/audit_m4_baseline.py
 !scripts/build_gt_reviewer.py
 !scripts/export_deploy_bundle.py
 !scripts/gpu_benchmark.py
@@ -79,6 +80,7 @@ src/eval/*
 !src/eval/__init__.py
 !src/eval/aishell4.py
 !src/eval/attribution.py
+!src/eval/baseline_audit.py
 !src/eval/metrics.py
 !src/eval/provenance.py
 !src/pipeline
@@ -96,6 +98,7 @@ src/routing/*
 tests/*
 !tests/test_aishell4.py
 !tests/test_attribution.py
+!tests/test_baseline_audit.py
 !tests/test_cohere_guard.py
 !tests/test_cuda_p0.py
 !tests/test_eval.py
