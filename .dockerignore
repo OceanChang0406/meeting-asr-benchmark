@@ -66,6 +66,7 @@ src/alignment/*
 src/asr/*
 !src/asr/__init__.py
 !src/asr/cohere_mlx.py
+!src/asr/native_mlx.py
 !src/asr/cohere_guard.py
 !src/asr/cohere_patch.py
 !src/asr/cohere_vllm.py
@@ -104,5 +105,6 @@ tests/*
 !tests/test_eval.py
 !tests/test_gpu_benchmark.py
 !tests/test_pipeline.py
+!tests/test_native_mlx.py
 !tests/test_provenance.py
 !tests/test_refactor.py

@@ -513,6 +513,8 @@ def _extract_turns(
     window_end: float | None = None,
     use_intersection: bool = False,
 ) -> list[dict[str, Any]]:
+    if isinstance(data, dict) and data.get("text_only") is True:
+        raise ValueError("Cannot extract turns from a text_only prediction")
     has_window = window_start is not None or window_end is not None
     w_start = 0.0 if window_start is None else float(window_start)
     w_end = float("inf") if window_end is None else float(window_end)

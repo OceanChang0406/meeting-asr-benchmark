@@ -431,6 +431,8 @@ def inventory_predictions(
                     issues.append("prediction_json_not_object")
                 else:
                     pred_data = loaded
+                    if loaded.get("text_only") is True:
+                        issues.append("text_only_prediction")
             except Exception:
                 issues.append("prediction_invalid_json")
 

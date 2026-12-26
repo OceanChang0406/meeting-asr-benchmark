@@ -237,7 +237,7 @@ W/M counts warmups and measurements. Load is `model_load_seconds` once per group
 
 | Target / Suite | Verified | Not Yet Executed |
 |---|---|---|
-| Full offline unit & mock suite (10 modules) | **253/253 Pass** (repo root & `/tmp`) | — |
+| Full offline unit & mock suite (11 modules) | **271/271 Pass** (repo root & `/tmp`) | — |
 | Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** + **L4 `overlap_3m`, `short_4m`, `medium_25m`, `long_60m_synthetic`** | — |
 | `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; the L4 rebuild reproduced the published manifest for all five slices | — |
 | CUDA Transformers (`cohere-*-cuda-senko`) on **NVIDIA L4** | **5 AISHELL-4 slices verified on live L4** (`18` unguarded runs across 3 short slices + `--cohere-guard` & `micro-batch 16` runs through `60m`) plus [10 P-006B groups](#p-006b-l4-regression) | Multi-run warm stats on `60m`; GPUTW RTX 3090 / RTX 5090 hardware runs |
@@ -249,3 +249,19 @@ W/M counts warmups and measurements. Load is `model_load_seconds` once per group
 
 - Private or proprietary recordings, internal transcripts, and internal statistics are excluded from all commits in this repository.
 - Synthetic `long_60m_synthetic` (`AISHELL-4`) is explicitly tagged `stress_test_only` and must not be aggregated with natural multi-speaker accuracy metrics.
+
+## Native MLX validation
+
+[Smoke commands](experiments.md#native-mlx) ran on M4. Both 45 s outputs matched the archived predictions after conversion. The table uses saved inference from five inputs per backend, including that same smoke input. These are offline scoring checks, not new long-file speed measurements. Qwen has no speaker labels. MOSS cpCER reflects joint transcription and speaker attribution.
+
+| AISHELL-4 | MOSS CER | MOSS cpCER | MOSS DER ±0.25 s | Qwen CER |
+|---|---:|---:|---:|---:|
+| 45 s | 27.42% | 30.65% | 2.00% | 23.12% |
+| 4 min | 9.11% | 9.11% | 0.98% | 10.22% |
+| 3 min overlap | 27.64% | 13.64% | 7.12% | 24.30% |
+| 25 min | 16.96% | 17.09% | 1.84% | 17.76% |
+| 60 min synthetic | 15.88% | 16.03% | 4.39% | 16.29% |
+
+At 25 minutes, clipping one MOSS end by 10 ms changed strict DER from 6.1016% to 6.1009%. Historical tables remain frozen. Overlapping speech can change the order of words in flattened CER. These inputs do not establish performance on Taiwanese meetings or natural hour-long recordings.
+
+The 45 s Metal runs preceded the stricter output checks. CPU replay validated both saved Metal outputs and all ten archived outputs with the revised adapter. No new inference is counted for this validation.

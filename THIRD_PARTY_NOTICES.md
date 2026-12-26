@@ -51,3 +51,12 @@ Users must review and accept upstream terms before pulling container images or d
 | Dataset | Sources | Licensing Disclosure |
 |---|---|---|
 | `AISHELL-4` (`data/public/aishell4/manifest.json`) | [Hugging Face `AISHELL/AISHELL-4`](https://huggingface.co/datasets/AISHELL/AISHELL-4) · [OpenSLR 111](https://www.openslr.org/111/) | Upstream distributions list `Apache-2.0` (Hugging Face dataset card) and `CC BY-SA 4.0` (OpenSLR 111); **raw audio and prepared slices are NOT bundled** and are downloaded directly by the user via `scripts/prepare_aishell4.py --allow-online`. |
+
+## Native MLX
+
+Optional local dependencies and weights are not redistributed. Tested snapshots (Apache-2.0 model metadata) and runtimes are listed separately.
+
+- [MOSS MLX 8-bit](https://huggingface.co/vanch007/mlx-MOSS-Transcribe-Diarize-8bit/tree/2bb7692bf0736339b925d0bcef07632a62e7bda1) with [moss-transcribe-diarize 0.1.0](https://github.com/vanch007/mlx-MOSS-Transcribe-Diarize/tree/6d3201ad3a422fa36ce557c0b2f41b5a54f5db2a).
+- [Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B/tree/7278e1e70fe206f11671096ffdd38061171dd6e5) with [mlx-qwen3-asr 0.4.4](https://github.com/moona3k/mlx-qwen3-asr).
+
+Runtime licenses from the tested package metadata are Apache-2.0 for `moss-transcribe-diarize 0.1.0` and `mlx-qwen3-asr 0.4.4`, and MIT for `mlx 0.33.0`. The MOSS 8-bit snapshot is a third-party conversion. Verify the pinned vanch007 model card and upstream weight terms separately before use or redistribution.

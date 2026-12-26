@@ -235,3 +235,23 @@ Before and after the run, model refs, snapshot listings and weight checksums mat
 - **On-GPU Check**: `scripts/gpu_benchmark.py` refuses to run a `cohere-*-cuda-senko` backend when an ASR weight sits outside CUDA or Senko does not run on CUDA, whatever device was requested or reported. The check runs right after loading, before the warmup, and leaves no summary on failure. It does not check the device used by every internal Senko operation.
 - **Data Gate**: `scripts/prepare_aishell4.py --verify-only` compares the slices on disk with the digests, durations and pairing in the published manifest. The Colab notebook rebuilds the slices and runs this check in Step 3; Step 4 repeats it against the manifest shipped in the bundle before any group is skipped or run; Step 5 calls `verify_slices()` on the deduplicated completed slices before scoring or packing anything. This data check stays offline, though the model loader can still download weights.
 - **Provenance Separation**: Runtime weights revisions (`model_revisions`, read from `model.config._commit_hash` or resolved locally via `snapshot_download(..., local_files_only=True)` when `model.config._name_or_path` maps to a 40-char Hugging Face cache snapshot, or `null` when unavailable such as behind HTTP APIs) are stored separately from the software `backend` identifier, paired with `audio_sha256`, normalized `effective_config`, `config_sha256`, and verified repo commit / `.bundle_version.json` metadata.
+
+## Native MLX
+
+These optional M4 backends use separate, preinstalled Python environments and local weights. The project lock does not install either runtime. Use Python 3.12, MLX 0.33.0 and the versions in [third-party notices](../THIRD_PARTY_NOTICES.md#native-mlx). Set MOSS_PY and QWEN_PY to trusted environment Python executables and MOSS_DIR and QWEN_DIR to the respective snapshot directories. Supply the interpreter directly on the CLI. Keep predictions private, including raw text.
+
+```bash
+set -eu
+: "${MOSS_PY:?}" "${MOSS_DIR:?}" "${QWEN_PY:?}" "${QWEN_DIR:?}"
+dir=$(mktemp -d)
+echo "$dir"
+wav=data/public/aishell4/audio/smoke_45s.wav
+gt=data/public/aishell4/gt/smoke_45s_gt.json
+.venv/bin/python scripts/benchmark.py moss-0.9b-mlx-8bit "$wav" "$dir/moss.json" --mlx-python "$MOSS_PY" --model-dir "$MOSS_DIR"
+.venv/bin/python scripts/benchmark.py qwen3-asr-1.7b-mlx "$wav" "$dir/qwen.json" --mlx-python "$QWEN_PY" --model-dir "$QWEN_DIR"
+.venv/bin/python scripts/score.py "$gt" "$dir/moss.json" "$dir/qwen.json" --out "$dir/scores.json"
+```
+
+Use 16 kHz mono PCM16 WAV, offline verbatim mode. MOSS uses greedy whole-file generation with a 32768-token ceiling. The adapter sorts by start then end and clips end overshoot up to 50 ms, counting changes. Larger overshoot, residual text and token exhaustion fail. Qwen uses Chinese FP16 without forced alignment. Its full-file CER is available with speaker metrics null and time windows disabled. Repetition checks scan normalized speech (lowercase alphanumerics after event and punctuation removal). A single character repeated more than 10 times consecutively (`max_char_run`) or a 2–8 character phrase repeated more than 5 times consecutively (`max_phrase_repeat`) sets `repetition_warning` without modifying the transcript. RTF uses inference time only. Worker RSS and MLX peak are distinct. The model fingerprint hashes sorted top-level JSON, TXT and safetensors filenames and contents. Interpreter startup, fingerprinting and loading are outside inference time.
+
+Both native adapters require scorable speech after normalization. MOSS accepts word-like bracketed events alongside speech and rejects malformed control fields. Qwen requires nonempty chunks with finite, positive-length intervals covering the file in order. Boundaries tolerate 1 microsecond of rounding. Normalized concatenated chunk text must match the transcript. These checks apply before saving benchmark predictions. They do not establish word-level timing or detect every omission in speech recognition.

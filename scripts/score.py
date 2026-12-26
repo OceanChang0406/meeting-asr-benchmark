@@ -49,6 +49,18 @@ def main() -> None:
     rows: list[dict] = []
     for pred_path in args.predictions:
         pred_data = json.loads(pred_path.read_text(encoding="utf-8"))
+        if pred_data.get("text_only") is True:
+            if args.window_start is not None or args.window_end is not None:
+                parser.error("Text-only predictions do not support time windows")
+            text = pred_data.get("text")
+            if not isinstance(text, str) or not text.strip():
+                parser.error("Missing text-only prediction")
+            rows.append(dict(file=pred_path.name, backend=pred_data.get("backend", pred_path.stem),
+                             rtf=round(float(pred_data["rtf"]), 4) if "rtf" in pred_data else None,
+                             cer=compute_cer(ref_full_text, text),
+                             cpcer=None, der_collar=None, der_strict=None, ref_speakers=None,
+                             hyp_speakers=None, boundary_straddling_count=None, boundary_straddling_turns=None))
+            continue
         hyp_turns = load_turns_from_benchmark_json(
             pred_data,
             window_start=args.window_start,
@@ -98,6 +110,9 @@ def main() -> None:
     print("| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for row in rows:
         dc = row["der_collar"]
+        if dc is None:
+            print(f"| `{row['file']}` | `{row['backend']}` | N/A | {row['cer']['cer']:.2%} |" + " N/A |" * 6)
+            continue
         print(
             f"| `{row['file']}` | `{row['backend']}` | "
             f"{row['ref_speakers']}/{row['hyp_speakers']} | "

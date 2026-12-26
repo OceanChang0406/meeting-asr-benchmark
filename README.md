@@ -30,6 +30,8 @@ flowchart TD
 
 | Backend | Components | Implementation & Tests | Hardware Status |
 |---|---|---|---|
+| `moss-0.9b-mlx-8bit` | MOSS 0.9B | [Speaker turns](docs/experiments.md#native-mlx) | M4 45 s smoke + 5 saved outputs |
+| `qwen3-asr-1.7b-mlx` | Qwen3-ASR 1.7B | [Text-only CER](docs/experiments.md#native-mlx) | M4 45 s smoke + 5 saved outputs |
 | `vibevoice` | `mlx-community/VibeVoice-ASR-4bit` | Implemented & unit-tested *(59-min MLX limit)* | Measured on M4 (2 slices) |
 | `cohere-nano-senko` | Cohere 2 Nano 6-bit MLX + Senko | Implemented & unit-tested | Measured on M4 (4 slices) |
 | `cohere-2b-senko` | Cohere 2B 6-bit MLX + Senko | Implemented & unit-tested | Measured on M4 (5 slices) |
@@ -62,7 +64,7 @@ ASR/
 │       └── manifest.json           # 5 public AISHELL-4 test slices & SHA-256 checksums
 ├── deploy/cuda/                    # Dockerfile, check_env.py (--require-cuda), Colab L4 notebook, GPUTW & vLLM scripts
 ├── src/
-│   ├── asr/                        # cohere_patch.py, cohere_mlx.py, cohere_guard.py, vibevoice_mlx.py, cohere_vllm.py
+│   ├── asr/                        # cohere_patch.py, cohere_mlx.py, cohere_guard.py, vibevoice_mlx.py, cohere_vllm.py, native_mlx.py
 │   ├── diarization/                # senko_runner.py, pyannote_runner.py
 │   ├── alignment/                  # aligner.py
 │   ├── routing/                    # overlap_detector.py, hybrid_router.py
@@ -77,7 +79,7 @@ ASR/
 │   ├── prepare_aishell4.py         # Reproducible AISHELL-4 downloader & slicer
 │   ├── build_gt_reviewer.py        # Standalone HTML audio review & Ground Truth exporter
 │   └── score.py                    # CER / cpCER / interval-intersection DER scorer
-└── tests/                          # 253 offline unit & mock tests across 10 modules
+└── tests/                          # 271 offline unit & mock tests across 11 modules
 ```
 
 ---
@@ -100,7 +102,7 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-Expected: **253 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
+Expected: **271 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
 
 Already have M4 prediction JSON files? The [offline baseline audit](docs/experiments.md#offline-m4-baseline-audit) rescores them, compares Guard runs and checks attribution for speakers with little total speech using only the CPU.
 

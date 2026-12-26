@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.asr.native_mlx import MOSS, QWEN, run_native
 from src.asr.cohere_guard import (
     DEFAULT_MAX_CHARS_PER_SECOND,
     DEFAULT_MAX_PHRASE_REPEAT,
@@ -108,6 +109,8 @@ def validate_yaml_defaults(
         for action in parser._actions
         if action.option_strings and action.dest != "help"
     }
+    if "mlx_python" in pre_defaults:
+        raise ValueError("--mlx-python must be supplied directly on the command line")
     unknown = set(pre_defaults) - set(option_actions)
     if unknown:
         raise ValueError(f"Unknown YAML config keys: {sorted(unknown)}")
@@ -162,7 +165,9 @@ def load_yaml_defaults(config_path: Path | None) -> dict[str, Any]:
 def build_parser(*, pre_defaults: dict[str, Any] | None = None) -> argparse.ArgumentParser:
     """Create the benchmark CLI parser with optional YAML-sourced defaults."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=tuple(MODELS.keys()))
+    parser.add_argument("backend", choices=(*MODELS, MOSS, QWEN))
+    parser.add_argument("--mlx-python", type=Path, help="Isolated local model interpreter")
+    parser.add_argument("--model-dir", type=Path, help="Local native MLX weights")
     parser.add_argument("audio", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML defaults file")
@@ -290,7 +295,12 @@ def main(argv: list[str] | None = None) -> None:
 
     local_files_only = not args.allow_online
     cohere_guard = resolve_cohere_guard(args, parser)
-    if args.backend == "vibevoice":
+    native = args.backend in (MOSS, QWEN)
+    if native:
+        if not args.model_dir or not args.mlx_python or args.allow_online or args.transcript_mode != "verbatim":
+            parser.error("Native MLX requires --model-dir and --mlx-python, offline verbatim only")
+        result = run_native(args.backend, args.audio, duration, args.model_dir, args.mlx_python)
+    elif args.backend == "vibevoice":
         result = run_vibevoice(args.audio, local_files_only=local_files_only)
     elif args.backend == "cohere-2b-pyannote":
         result = run_cohere_pyannote(
@@ -384,6 +394,10 @@ def main(argv: list[str] | None = None) -> None:
         # Off keeps the recorded config identical to the published baseline.
         effective_config.update(cohere_guard_effective_config(cohere_guard))
 
+    if native:
+        device_hint = "mlx-metal"
+        peak_rss_bytes = result["worker_rss_bytes"]
+        effective_config = dict(backend=args.backend, offset=args.offset, **result["settings"])
     result.update(
         backend=args.backend,
         audio=args.audio.name,

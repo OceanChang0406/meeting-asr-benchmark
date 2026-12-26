@@ -30,6 +30,8 @@ flowchart TD
 
 | 後端名稱 | 組成元件 | 實作與測試狀態 | 硬體實測狀態 |
 |---|---|---|---|
+| `moss-0.9b-mlx-8bit` | MOSS 0.9B | [原生多人稿](docs/experiments.md#native-mlx) | M4 實跑 45 秒，重播共 5 片（含同一 45 秒片段） |
+| `qwen3-asr-1.7b-mlx` | Qwen3-ASR 1.7B | [純文字 CER](docs/experiments.md#native-mlx) | M4 實跑 45 秒，重播共 5 片（含同一 45 秒片段） |
 | `vibevoice` | `mlx-community/VibeVoice-ASR-4bit` | 已實作並通過離線測試 *（MLX 上限 59 分鐘）* | M4 實測 2 個切片 |
 | `cohere-nano-senko` | Cohere 2 Nano 6-bit MLX + Senko | 已實作並通過離線測試 | M4 實測 4 個切片 |
 | `cohere-2b-senko` | Cohere 2B 6-bit MLX + Senko | 已實作並通過離線測試 | M4 實測 5 個切片 |
@@ -62,7 +64,7 @@ ASR/
 │       └── manifest.json           # 5 組公開 AISHELL-4 測試切片與 SHA-256 checksum
 ├── deploy/cuda/                    # Dockerfile, check_env.py (--require-cuda), Colab L4 Notebook, GPUTW 與 vLLM 腳本
 ├── src/
-│   ├── asr/                        # cohere_patch.py, cohere_mlx.py, cohere_guard.py, vibevoice_mlx.py, cohere_vllm.py
+│   ├── asr/                        # cohere_patch.py, cohere_mlx.py, cohere_guard.py, vibevoice_mlx.py, cohere_vllm.py, native_mlx.py
 │   ├── diarization/                # senko_runner.py, pyannote_runner.py
 │   ├── alignment/                  # aligner.py
 │   ├── routing/                    # overlap_detector.py, hybrid_router.py
@@ -77,7 +79,7 @@ ASR/
 │   ├── prepare_aishell4.py         # 可重現下載與切分 AISHELL-4 公開切片
 │   ├── build_gt_reviewer.py        # 單檔本機 HTML 音檔試聽／校對與 GT JSON 工具
 │   └── score.py                    # 批次計算 CER / cpCER / 區間交集 DER CLI
-└── tests/                          # 共 253 項離線單元與 Mock 測試（橫跨 10 個測試模組）
+└── tests/                          # 共 271 項離線單元與 Mock 測試（橫跨 11 個測試模組）
 ```
 
 ---
@@ -100,7 +102,7 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-預期結果：**253 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
+預期結果：**271 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
 
 已有 M4 預測 JSON 時，可用 [離線基準查核](docs/experiments.md#offline-m4-baseline-audit) 重評、比較重複防護開關前後的結果，並檢查總發言時間較短的講者是否被正確辨識。全程使用 CPU，無需載入模型。
 
