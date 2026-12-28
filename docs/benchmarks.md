@@ -296,3 +296,26 @@ Each system takes a turn as main draft with the other two as peers. [A, F and G]
 | AISHELL-4 natural | MOSS 0.9B | 5,771 | 979 (16.96%) | 1,011 (17.52%) | 970 (16.81%) |
 
 The manual sample uses three excerpts with conversion to simplified Chinese on both sides. Cohere words were grouped by speaker using whole-meeting Senko intervals cropped to the scored regions. Qwen used a single text segment. MOSS used its own turns. The public sample uses only the natural 25-minute slice, avoiding shorter prefixes and synthetic repetition. G reduced every aggregate relative to A. On the manual set, F and G each regressed on 1/9 clip/draft pairs (+1 edit on the same pair). On the public slice, F regressed on 1/3 drafts (MOSS, +32 edits) and G on 0/3. F beat G in four of the six aggregate rows. The evaluation is exploratory. Reference-assisted upper bounds and separate acoustic localization experiments are excluded. These results do not establish a deployment default or speaker accuracy.
+
+### Second-pass results
+
+Keep [G](#three-draft-fusion) as the comparison point. None of the two-order judges or likelihood checks beat it on both sets. The Loyal 6GB single-order result at 35 characters illustrates the risk of choosing one prompt order. Manual errors fell from 745 to 743, then rose to 758 with the choices reversed. The original order also increased public errors to 3,076.
+
+Entries are **edit counts summed over three drafts** of the same recordings. Lower is better. Read paired columns as 12 and 35 characters of context per side. The single values do not use those windows.
+
+| Decision on equal-length edits | Manual | AISHELL-4 natural |
+|---|---:|---:|
+| G, accept all | 745 | 3,066 |
+| Skip all | 767 | 3,130 |
+| Qwen3-4B, both orders | 767 / 765 | 3,124 / 3,126 |
+| Qwen3.5-2B 4-bit, both orders | 767 / 767 | 3,128 / 3,130 |
+| Gemma 4 E2B 4-bit, both orders | 764 / 765 | 3,125 / 3,130 |
+| Loyal 6GB, both orders | 755 / 757 | 3,101 / 3,106 |
+| Loyal Puli 1.5 30B, both orders | 758 / 762 | 3,112 / 3,098 |
+| Loyal 6GB, text likelihood | 750 / 753 | 3,092 / 3,083 |
+| Loyal Puli 1.5 30B, text likelihood | 752 / 758 | 3,092 / 3,089 |
+| Qwen3-ASR 1.7B, audio-conditioned likelihood | 752 | 3,087 |
+
+The excluded development set had 934 edits under G and 938 with audio rescoring. It was used for diagnostics only.
+
+Of 60 audio-conditioned reversals across the manual and public sets, 13 helped in isolation, 40 hurt and seven were neutral. The table recomputes complete drafts. A position can cost more than one edit. See [decision rules and limitations](experiments.md#second-pass-methods).
