@@ -108,6 +108,8 @@ Already have M4 prediction JSON files? The [offline baseline audit](docs/experim
 
 Compare three saved drafts with [offline consensus fusion](docs/experiments.md#offline-consensus-fusion). The [aggregate comparison](docs/benchmarks.md#three-draft-fusion) includes regressions.
 
+For saved meeting drafts, start with [speaker diagnostics](docs/benchmarks.md#speaker-comparison) and compare fusion against the original. [Second-pass judging](docs/benchmarks.md#second-pass-results) and [TinyASR prompting](docs/benchmarks.md#tinyasr-on-apple-m4) remain research results.
+
 ### 3. Reproduce Public `AISHELL-4` Pipeline & Check Environment
 
 ```bash

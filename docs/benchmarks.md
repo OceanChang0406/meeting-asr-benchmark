@@ -319,3 +319,24 @@ Entries are **edit counts summed over three drafts** of the same recordings. Low
 The excluded development set had 934 edits under G and 938 with audio rescoring. It was used for diagnostics only.
 
 Of 60 audio-conditioned reversals across the manual and public sets, 13 helped in isolation, 40 hurt and seven were neutral. The table recomputes complete drafts. A position can cost more than one edit. See [decision rules and limitations](experiments.md#second-pass-methods).
+
+### Other offline engine trials
+
+With the same Cohere 2B Q8-Q6 engine (ninehills), batching sped up the measured stage by 1.221× and 1.267× on the natural 25-minute slice and by 1.272× and 1.280× on the synthetic 60-minute stress test. Each pair lists project segmentation first and ninehills segmentation second. Timing started with known cuts and ended at token IDs. The largest absolute CER difference was 0.0347 percentage points. These single-run pairs exclude finding cuts and assembling text. They do not establish an end-to-end speed ranking.
+
+The audio.cpp Cohere Nano and 2B runs both hit the token cap on the overlapping-speech slice. Exclude them from quality comparisons. For Qwen, re-encoding did not establish why decoding stopped. Missing stop signals remain unknown.
+
+### TinyASR on Apple M4
+
+In a single shared-machine run on the natural 25-minute slice, TinyASR took 22.78 seconds after loading (RTF 0.0152, peak child RSS 281.8 MiB) at 27.50% CER. The text-only result gives no speaker score. Compare the [native MLX measurements](#native-mlx-validation) separately. Runtime conditions and output capabilities differ.
+
+Adding the separate three-minute overlap slice yielded 6,849 reference characters and 96 keyword occurrences. The two shorter prefixes and synthetic stress recording are excluded. No prompt improved keyword retention.
+
+| Prompt | Character edits | Keyword misses | Extra occurrences | Misses on eligible occurrences |
+|---|---:|---:|---:|---:|
+| None | 1,948 | 47 | 0 | See matched subsets below |
+| Unrelated | 1,948 | 48 | 0 | No target coverage |
+| Qwen-selected | 1,946 | 48 | 0 | 13/37 |
+| Reference-selected | 1,946 | 48 | 0 | 11/32 |
+
+Without prompts the same eligible subsets also missed 13/37 and 11/32 respectively. The extra miss was outside coverage. Zero extra keyword occurrences does not rule out other insertions. See [keyword and replay methods](experiments.md#tinyasr-methods).

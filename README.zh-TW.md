@@ -108,6 +108,8 @@ root="$(git rev-parse --show-toplevel)"
 
 已有三份辨識稿時，可用[離線共識融合](docs/experiments.md#offline-consensus-fusion)比較文字變化。[彙總結果](docs/benchmarks.md#three-draft-fusion)也列出退步情形。
 
+已有會議逐字稿時，建議先檢查[講者歸屬](docs/benchmarks.md#speaker-comparison)，再比較融合前後的文字。[二次裁決](docs/benchmarks.md#second-pass-results)與 [TinyASR 提示](docs/benchmarks.md#tinyasr-on-apple-m4)目前僅有研究結果。
+
 ### 3. 重現公開 `AISHELL-4` 流程、環境檢查與產生乾淨部署包
 
 ```bash

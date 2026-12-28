@@ -32,3 +32,5 @@ scripts/          # benchmark.py, attribute_errors.py, audit_m4_baseline.py, gpu
   - `run_concurrency_sweep()`: benchmarks `asr-only` (`diarization_workers=0`) vs `end-to-end` (`diarization_workers=1`, `diarization_serialized=True`) using HTTP requests to a local/remote vLLM server, reporting 7 per-stage timing distributions (`min/mean/p50/p95/p99/max`), `error_samples`, and throughput/cost per audio hour.
   - `GpuTelemetryMonitor`: polls `nvidia-smi` at configurable intervals for `gpu_util_*` and `vram_used_*`.
 - **`src/eval/provenance.py`**: Resolves Git commit/dirty status only when `git rev-parse --show-toplevel == repo_root` (falling back to `.bundle_version.json` when extracted inside another directory), computes and verifies deterministic `bundle_content_sha256` across allowlisted files, computes `audio_sha256` and `config_sha256`, and records package versions and device hints without leaking environment secrets.
+
+The [offline fusion function](experiments.md#offline-consensus-fusion) operates on saved text. It does not invoke recognition, rescore audio or change speaker assignments.

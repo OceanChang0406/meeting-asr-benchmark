@@ -13,4 +13,5 @@
 | **Cohere repetition guard** | Opt-in re-run of MLX & CUDA Cohere chunks stuck in repetition, plus edit-path error attribution diagnostics ([M4](benchmarks.md#repetition-guard-opt-in), [L4](benchmarks.md#cuda-repetition-guard-opt-in)) | Experimental, measured on M4 & L4 |
 | **Next Hardware Runs** | GPUTW `RTX 3090` `vLLM` `1/4/8/16` concurrency sweep; live `docker build` | **Awaiting GPU / Docker Host** |
 | **P2 (Planned)** | Native `VibeVoice-ASR` CUDA (`BF16` / selective `NF4`), `Hybrid` CUDA pipeline, multi-worker diarization scaling if telemetry shows `diar_lock` bottleneck | Planned after Fast Mode GPU baselines |
+| **Offline draft comparison** | [Three-draft fusion](benchmarks.md#three-draft-fusion) and [speaker diagnostics](experiments.md#speaker-overlap-counts) | Available for offline evaluation |
 | **Licensing** | [Apache License 2.0](../LICENSE) for first-party code | Complete |
