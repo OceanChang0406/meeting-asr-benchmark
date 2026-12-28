@@ -249,6 +249,36 @@ class TestBaselineAudit(unittest.TestCase):
             self.assertIn("0.333333", md)
             self.assertIn("+33.3333 pp", md)
 
+    def test_distinct_overlap_counts_by_stage(self):
+        def turn(label, start, end):
+            return {"speaker": label, "start": start, "end": end, "text": "x"}
+
+        gt = {"turns": [turn("A", 0, 2), turn("B", 2, 2.4)]}
+        pred = {
+            "diarization_raw": [turn("Y", 0, 1), turn("X", 1, 2), turn("Z", 2, 2.4)],
+            "diarization_merged": [turn("Z", 0, 2.4)],
+            "turns": [turn("B", 0, 2), turn("A", 2, 2.4)],
+        }
+        report = diagnose_missed_speakers(gt, pred, slice_name="synthetic")
+        stages = report["stages"]
+        raw = stages["diarization_raw"]["overlap_counts"]
+        self.assertEqual(raw["per_reference"], {"zero": 0, "one": 1, "multiple": 1})
+        self.assertEqual(raw["per_prediction"]["one"], 3)
+        self.assertEqual(stages["diarization_merged"]["overlap_counts"]["per_prediction"]["multiple"], 1)
+        self.assertEqual(stages["final"]["overlap_counts"]["per_reference"]["one"], 2)
+        md = render_speakers_markdown(aggregate_speaker_diagnostics([report]))
+        self.assertIn("| `synthetic` | 0 / 1 / 1 | 0 / 3 / 0 |", md)
+
+    def test_overlap_counts_empty_missing_and_simultaneous(self):
+        gt = {"turns": [{"start": 0, "end": 1, "speaker": s, "text": "x"} for s in "AB"]}
+        pred = {"turns": gt["turns"] * 2, "diarization_raw": []}
+        stages = diagnose_missed_speakers(gt, pred, slice_name="simultaneous")["stages"]
+        self.assertIsNone(stages["diarization_merged"]["overlap_counts"])
+        empty = stages["diarization_raw"]["overlap_counts"]
+        self.assertEqual(empty["per_reference"]["zero"], 2)
+        self.assertEqual(sum(empty["per_prediction"].values()), 0)
+        self.assertEqual(stages["final"]["overlap_counts"]["per_prediction"]["multiple"], 2)
+
     def test_ultra_short_speaker_covered_by_another_speaker_and_stage_independence(self):
         gt = {
             "turns": [

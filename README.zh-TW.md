@@ -79,7 +79,7 @@ ASR/
 │   ├── prepare_aishell4.py         # 可重現下載與切分 AISHELL-4 公開切片
 │   ├── build_gt_reviewer.py        # 單檔本機 HTML 音檔試聽／校對與 GT JSON 工具
 │   └── score.py                    # 批次計算 CER / cpCER / 區間交集 DER CLI
-└── tests/                          # 共 271 項離線單元與 Mock 測試（橫跨 11 個測試模組）
+└── tests/                          # 共 273 項離線單元與 Mock 測試（橫跨 11 個測試模組）
 ```
 
 ---
@@ -102,7 +102,7 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-預期結果：**271 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
+預期結果：**273 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
 
 已有 M4 預測 JSON 時，可用 [離線基準查核](docs/experiments.md#offline-m4-baseline-audit) 重評、比較重複防護開關前後的結果，並檢查總發言時間較短的講者是否被正確辨識。全程使用 CPU，無需載入模型。
 

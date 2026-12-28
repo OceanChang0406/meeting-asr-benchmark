@@ -1813,6 +1813,7 @@ def _evaluate_stage_against_ref(
             "speaker_mapping": None,
             "buckets": None,
             "per_ref_speaker": None,
+            "overlap_counts": None,
         }
 
     hyp_by_spk = _extract_speaker_intervals(hyp_items)
@@ -1894,12 +1895,22 @@ def _evaluate_stage_against_ref(
             "attribution_accuracy_rate": round(attr_s / ref_s, 6) if ref_s > 0.0 else None,
         }
 
+    # Count distinct labels before assignment. Overlapping speech can also cause multiple hits.
+    def distribution(axis: int) -> dict[str, int]:
+        counts = np.count_nonzero(overlap_matrix > 0, axis=axis)
+        return {
+            "zero": int(np.count_nonzero(counts == 0)),
+            "one": int(np.count_nonzero(counts == 1)),
+            "multiple": int(np.count_nonzero(counts > 1)),
+        }
+
     return {
         "available": True,
         "hyp_speaker_count": len(hyp_spks),
         "speaker_mapping": mapping,
         "buckets": buckets_out,
         "per_ref_speaker": per_ref_speaker,
+        "overlap_counts": {"per_reference": distribution(1), "per_prediction": distribution(0)},
     }
 
 
@@ -2376,6 +2387,23 @@ def render_speakers_markdown(report: dict[str, Any]) -> str:
                     f"{b['ref_speech_seconds']:.3f} | {_fmt_pct(b['any_pred_coverage_rate'])} | "
                     f"{_fmt_pct(b['attribution_accuracy_rate'])} |"
                 )
+
+        lines.extend([
+            "",
+            "Distinct overlapping labels before matching (zero / one / multiple). "
+            "Simultaneous speech can also produce multiple overlaps.",
+            "",
+            "| Slice | Predictions per reference | References per prediction |",
+            "| --- | ---: | ---: |",
+        ])
+        for item in report["slices"]:
+            counts = item["stages"][stage_name].get("overlap_counts")
+            cells = [
+                " / ".join(str(counts[side][key]) for key in ("zero", "one", "multiple"))
+                if counts else "N/A"
+                for side in ("per_reference", "per_prediction")
+            ]
+            lines.append(f"| `{item['slice_name']}` | {cells[0]} | {cells[1]} |")
 
         agg = report["stages"][stage_name]
         if agg.get("buckets"):

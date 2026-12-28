@@ -237,7 +237,7 @@ W/M counts warmups and measurements. Load is `model_load_seconds` once per group
 
 | Target / Suite | Verified | Not Yet Executed |
 |---|---|---|
-| Full offline unit & mock suite (11 modules) | **271/271 Pass** (repo root & `/tmp`) | — |
+| Full offline unit & mock suite (11 modules) | **273/273 Pass** (repo root & `/tmp`) | — |
 | Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** + **L4 `overlap_3m`, `short_4m`, `medium_25m`, `long_60m_synthetic`** | — |
 | `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; the L4 rebuild reproduced the published manifest for all five slices | — |
 | CUDA Transformers (`cohere-*-cuda-senko`) on **NVIDIA L4** | **5 AISHELL-4 slices verified on live L4** (`18` unguarded runs across 3 short slices + `--cohere-guard` & `micro-batch 16` runs through `60m`) plus [10 P-006B groups](#p-006b-l4-regression) | Multi-run warm stats on `60m`; GPUTW RTX 3090 / RTX 5090 hardware runs |
@@ -265,3 +265,19 @@ W/M counts warmups and measurements. Load is `model_load_seconds` once per group
 At 25 minutes, clipping one MOSS end by 10 ms changed strict DER from 6.1016% to 6.1009%. Historical tables remain frozen. Overlapping speech can change the order of words in flattened CER. These inputs do not establish performance on Taiwanese meetings or natural hour-long recordings.
 
 The 45 s Metal runs preceded the stricter output checks. CPU replay validated both saved Metal outputs and all ten archived outputs with the revised adapter. No new inference is counted for this validation.
+
+### Speaker comparison
+
+Apple M4, three manually checked Mandarin excerpts from two meetings. This small development sample is neither blind nor representative. Both diarizers estimated counts using the same audio. Cohere 2B words and times were fixed. Senko used merged intervals for scoring and assignment. Community-1 used standard diarization for scoring and exclusive intervals for assignment.
+
+| Pipeline | DER (±0.25 s) | cpCER edits / 1,502 characters | cpCER |
+|---|---:|---:|---:|
+| Cohere + Senko (Core ML) | 7.36% | 332 | 22.10% |
+| Cohere + pyannote Community-1 (MPS) | 27.00% | 662 | 44.07% |
+| MOSS, separate end-to-end baseline | 15.19% | 377 | 25.10% |
+
+Each excerpt was matched independently. DER pools 220.58 reference speaker seconds using original intervals before the optional endpoint clipping sensitivity check. cpCER uses the same Chinese character conversion on both sides. MOSS changes both text and speaker predictions. These figures do not establish a routing rule for longer meetings.
+
+A separate assignment audit examined responses lasting at most one second after a speaker change, with a single reference speaker at the midpoint. For each diarizer, 11 of 39 responses overlapped an interval from the mapped speaker. This measures interval availability, not correct word assignment. Senko had 28 local gaps. Community-1 had 18 missing whole-clip matches and 10 local gaps. One excerpt contributed 36 responses. [Overlap counts](experiments.md#speaker-overlap-counts) describe label intersections, a different unit.
+
+Whole-meeting enrollment and reference-assisted experiments with CAMPPlus, ECAPA-TDNN and WeSpeaker explored identity errors. Human-selected enrollment and oracle boundaries are diagnostic conditions, unavailable during automatic transcription. Compare enrollment durations only within a fixed query set because the public enrollment cohorts share queries. In a separate whole-meeting replay cropped to the checked regions, replacing both the speaker identities and boundaries with reference annotations reduced post-assignment cpCER from 341 to 281 edits out of 1,502 (22.70% to 18.71%). This changes two inputs together and still leaves word timing and recognition errors. In a segmented MOSS trial with 120-second cores and one second of overlap, no shared text anchor qualified at any of 13 boundaries across two clips. Longer overlaps remain untested in that trial. Keep whole-file generation as the comparison point and report token limits and alignment failures separately.

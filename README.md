@@ -79,7 +79,7 @@ ASR/
 │   ├── prepare_aishell4.py         # Reproducible AISHELL-4 downloader & slicer
 │   ├── build_gt_reviewer.py        # Standalone HTML audio review & Ground Truth exporter
 │   └── score.py                    # CER / cpCER / interval-intersection DER scorer
-└── tests/                          # 271 offline unit & mock tests across 11 modules
+└── tests/                          # 273 offline unit & mock tests across 11 modules
 ```
 
 ---
@@ -102,7 +102,7 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-Expected: **271 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
+Expected: **273 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
 
 Already have M4 prediction JSON files? The [offline baseline audit](docs/experiments.md#offline-m4-baseline-audit) rescores them, compares Guard runs and checks attribution for speakers with little total speech using only the CPU.
 
