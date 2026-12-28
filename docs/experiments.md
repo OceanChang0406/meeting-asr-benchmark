@@ -261,3 +261,18 @@ Both native adapters require scorable speech after normalization. MOSS accepts w
 The offline audit's `speakers` report adds `overlap_counts` to each slice and stage before one-to-one matching. For each reference label, count distinct prediction labels sharing positive time after merging each label's own intervals. Bin the label once under `per_reference` as `zero`, `one` or `multiple`. Reverse the roles for `per_prediction`. The bin totals equal the respective label counts. Touching endpoints contribute nothing. A missing stage has null counts. An empty prediction puts every reference label in zero.
 
 Multiple matches can flag fragmentation or merging, but simultaneous speech and small timing errors also produce them. Inspect the [speaker comparison](benchmarks.md#speaker-comparison) alongside DER and cpCER. Keep label-level reports local.
+
+### Offline consensus fusion
+
+Run from the repository root with the offline test environment. Supply a list or tuple of normalized turn strings per system, in chronological order for exactly the same audio. Use `src.eval.metrics.normalize_eval_text` on each turn after any shared script conversion, and treat the reference identically when scoring. A text-only draft can supply one string in a list. Its internal turn boundaries are unknown.
+
+```python
+from src.eval.fusion import fuse_transcripts
+
+text, edits = fuse_transcripts(["甲乙丙"], ["甲丁丙"], ["甲丁丙"])
+assert (text, edits) == ("甲丁丙", [(1, 2, "丁")])
+```
+
+The first draft sets the coordinate system. Offsets are zero-based Python character indices in its joined string, with exclusive ends. A returns the original. F requires both peers to agree on the same edit. Single substitutions need matching neighbors on both sides and the same replacement at the main position in both alignment directions. The peer offset can shift within repeated text. Phrase edits allow up to four characters per side between two-character anchors. Phrase anchor positions must agree in both directions and stay inside a turn with the edit. A repeated character may still be resolved as a whole phrase. Single substitutions take precedence. Only U+4E00–U+9FFF edits passing a fixed exclusion list for common numerals, negations and modality markers are eligible. This heuristic cannot guarantee semantic fidelity.
+
+G (the function default) removes pure deletions from F but permits insertions and shorter replacements. No reference text, audio, model calls or inferred speaker times enter the function. Alignment memory scales with the product of draft lengths. Use bounded, corresponding excerpts. [Aggregate results](benchmarks.md#three-draft-fusion) apply to saved drafts, not to real-time captions.

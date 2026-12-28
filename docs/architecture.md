@@ -13,7 +13,7 @@ src/
 ├── alignment/    # aligner.py
 ├── routing/      # overlap_detector.py, hybrid_router.py
 ├── pipeline/     # fast.py, hybrid.py
-└── eval/         # metrics.py, attribution.py, baseline_audit.py, aishell4.py, provenance.py
+└── eval/         # metrics.py, attribution.py, baseline_audit.py, fusion.py, aishell4.py, provenance.py
 deploy/cuda/      # Dockerfile, README.md, check_env.py, write_provenance.py, colab_l4_benchmark.ipynb, start_vllm_cohere.sh, run_gputw_benchmark.sh
 scripts/          # benchmark.py, attribute_errors.py, audit_m4_baseline.py, gpu_benchmark.py, export_deploy_bundle.py, prepare_aishell4.py, build_gt_reviewer.py, score.py
 ```

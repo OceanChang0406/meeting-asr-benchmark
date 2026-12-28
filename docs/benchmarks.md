@@ -237,7 +237,7 @@ W/M counts warmups and measurements. Load is `model_load_seconds` once per group
 
 | Target / Suite | Verified | Not Yet Executed |
 |---|---|---|
-| Full offline unit & mock suite (11 modules) | **273/273 Pass** (repo root & `/tmp`) | — |
+| Full offline unit & mock suite (12 modules) | **282/282 Pass** (repo root & `/tmp`) | — |
 | Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** + **L4 `overlap_3m`, `short_4m`, `medium_25m`, `long_60m_synthetic`** | — |
 | `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; the L4 rebuild reproduced the published manifest for all five slices | — |
 | CUDA Transformers (`cohere-*-cuda-senko`) on **NVIDIA L4** | **5 AISHELL-4 slices verified on live L4** (`18` unguarded runs across 3 short slices + `--cohere-guard` & `micro-batch 16` runs through `60m`) plus [10 P-006B groups](#p-006b-l4-regression) | Multi-run warm stats on `60m`; GPUTW RTX 3090 / RTX 5090 hardware runs |
@@ -281,3 +281,18 @@ Each excerpt was matched independently. DER pools 220.58 reference speaker secon
 A separate assignment audit examined responses lasting at most one second after a speaker change, with a single reference speaker at the midpoint. For each diarizer, 11 of 39 responses overlapped an interval from the mapped speaker. This measures interval availability, not correct word assignment. Senko had 28 local gaps. Community-1 had 18 missing whole-clip matches and 10 local gaps. One excerpt contributed 36 responses. [Overlap counts](experiments.md#speaker-overlap-counts) describe label intersections, a different unit.
 
 Whole-meeting enrollment and reference-assisted experiments with CAMPPlus, ECAPA-TDNN and WeSpeaker explored identity errors. Human-selected enrollment and oracle boundaries are diagnostic conditions, unavailable during automatic transcription. Compare enrollment durations only within a fixed query set because the public enrollment cohorts share queries. In a separate whole-meeting replay cropped to the checked regions, replacing both the speaker identities and boundaries with reference annotations reduced post-assignment cpCER from 341 to 281 edits out of 1,502 (22.70% to 18.71%). This changes two inputs together and still leaves word timing and recognition errors. In a segmented MOSS trial with 120-second cores and one second of overlap, no shared text anchor qualified at any of 13 boundaries across two clips. Longer overlaps remain untested in that trial. Keep whole-file generation as the comparison point and report token limits and alignment failures separately.
+
+### Three-draft fusion
+
+Each system takes a turn as main draft with the other two as peers. [A, F and G](experiments.md#offline-consensus-fusion) use the same normalized inputs. Counts are whole-draft character edit distances summed over clips. CER divides each count by the reference characters for that row. The three rows in a set reuse the same audio.
+
+| Set | Main draft | Characters | A edits (CER) | F edits (CER) | G edits (CER) |
+|---|---|---:|---:|---:|---:|
+| Manually checked | Cohere 2B | 1,502 | 205 (13.65%) | 201 (13.38%) | 199 (13.25%) |
+| Manually checked | Qwen3-ASR 1.7B | 1,502 | 274 (18.24%) | 258 (17.18%) | 262 (17.44%) |
+| Manually checked | MOSS 0.9B | 1,502 | 296 (19.71%) | 283 (18.84%) | 284 (18.91%) |
+| AISHELL-4 natural | Cohere 2B | 5,771 | 1,197 (20.74%) | 1,095 (18.97%) | 1,101 (19.08%) |
+| AISHELL-4 natural | Qwen3-ASR 1.7B | 5,771 | 1,025 (17.76%) | 992 (17.19%) | 995 (17.24%) |
+| AISHELL-4 natural | MOSS 0.9B | 5,771 | 979 (16.96%) | 1,011 (17.52%) | 970 (16.81%) |
+
+The manual sample uses three excerpts with conversion to simplified Chinese on both sides. Cohere words were grouped by speaker using whole-meeting Senko intervals cropped to the scored regions. Qwen used a single text segment. MOSS used its own turns. The public sample uses only the natural 25-minute slice, avoiding shorter prefixes and synthetic repetition. G reduced every aggregate relative to A. On the manual set, F and G each regressed on 1/9 clip/draft pairs (+1 edit on the same pair). On the public slice, F regressed on 1/3 drafts (MOSS, +32 edits) and G on 0/3. F beat G in four of the six aggregate rows. The evaluation is exploratory. Reference-assisted upper bounds and separate acoustic localization experiments are excluded. These results do not establish a deployment default or speaker accuracy.

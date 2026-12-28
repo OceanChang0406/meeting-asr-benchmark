@@ -82,6 +82,7 @@ src/eval/*
 !src/eval/aishell4.py
 !src/eval/attribution.py
 !src/eval/baseline_audit.py
+!src/eval/fusion.py
 !src/eval/metrics.py
 !src/eval/provenance.py
 !src/pipeline
@@ -103,6 +104,7 @@ tests/*
 !tests/test_cohere_guard.py
 !tests/test_cuda_p0.py
 !tests/test_eval.py
+!tests/test_fusion.py
 !tests/test_gpu_benchmark.py
 !tests/test_pipeline.py
 !tests/test_native_mlx.py
