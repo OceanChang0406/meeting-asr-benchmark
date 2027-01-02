@@ -56,6 +56,7 @@ TRACKED_RUNTIME_PACKAGES = (
     "transformers",
     "vllm",
     "mlx-audio",
+    "opencc-python-reimplemented",
     "senko",
     "pyannote-audio",
     "huggingface-hub",

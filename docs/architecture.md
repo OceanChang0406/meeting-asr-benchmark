@@ -6,6 +6,8 @@ Use `scripts/benchmark.py` for a single prediction. The fast path assigns recogn
 
 `scripts/gpu_benchmark.py` reuses loaded models across warm runs except for Hybrid (`persistent_model_reuse=false`). Use this runner for CUDA device checks, bundle validation and chunk batching controls. Its group summary is for timing and resource analysis. Pass saved individual predictions to `scripts/score.py`. Predictions share the fields needed for scoring. Do not assume they include every raw diarization or provenance field of the single-run format. Preserve the group summary alongside them. Run configurations in separate processes because cache settings and alignment diagnostics are process-wide. Check free device memory for Senko before sharing a GPU with vLLM.
 
+`scripts/transcribe_meeting.py` imports local audio for offline transcription or replays saved turns. `src/app` keeps raw, OpenCC s2tw display and edited text separate. The 127.0.0.1 reviewer lets users correct speaker labels and export TXT, Markdown, SRT and JSON. Canonical WAV import bypasses ffmpeg. Overwrite transactions back up existing files with hard links or copies and publish the session last.
+
 Offline fusion and edit attribution use dynamic programming. Memory can grow with the product of the input lengths. Check on shorter inputs before attempting multi-hour comparisons.
 
 ## System Architecture
@@ -14,6 +16,7 @@ The repository cleanly separates speech recognition adapters, diarization engine
 
 ```text
 src/
+├── app/          # display.py, ingest.py, server.py, session.py
 ├── asr/          # cohere_patch.py, cohere_mlx.py, cohere_guard.py, vibevoice_mlx.py, cohere_vllm.py, native_mlx.py
 ├── diarization/  # senko_runner.py, pyannote_runner.py
 ├── alignment/    # aligner.py
@@ -21,7 +24,7 @@ src/
 ├── pipeline/     # fast.py, hybrid.py
 └── eval/         # metrics.py, attribution.py, baseline_audit.py, fusion.py, aishell4.py, provenance.py
 deploy/cuda/      # Dockerfile, README.md, check_env.py, write_provenance.py, colab_l4_benchmark.ipynb, start_vllm_cohere.sh, run_gputw_benchmark.sh
-scripts/          # benchmark.py, attribute_errors.py, audit_m4_baseline.py, gpu_benchmark.py, export_deploy_bundle.py, prepare_aishell4.py, build_gt_reviewer.py, score.py
+scripts/          # benchmark.py, attribute_errors.py, audit_m4_baseline.py, gpu_benchmark.py, export_deploy_bundle.py, prepare_aishell4.py, build_gt_reviewer.py, score.py, transcribe_meeting.py
 ```
 
 ## Milestone 4 Additions

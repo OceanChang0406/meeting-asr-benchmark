@@ -21,6 +21,7 @@ The original code is licensed under the [Apache License 2.0](./LICENSE). This gr
 | `requests` | `>=2.31` (locked `2.34.2`) | `Apache-2.0` *(verified in local `2.34.2` metadata)* | [github.com/psf/requests](https://github.com/psf/requests) |
 | `soundfile` | `>=0.12` (locked `0.14.0`) | `BSD-3-Clause` *(verified in local `0.14.0` metadata)* | [github.com/bastibe/python-soundfile](https://github.com/bastibe/python-soundfile) |
 | `scipy` *(direct project dependency)* | Locked in `uv.lock` | `BSD-3-Clause` *(verify installed wheel metadata)* | [github.com/scipy/scipy](https://github.com/scipy/scipy) |
+| `opencc-python-reimplemented` (s2tw display) | `==0.1.7` | `Apache-2.0` (installed metadata and LICENSE.txt) | [PyPI](https://pypi.org/project/opencc-python-reimplemented/0.1.7/) |
 | `accelerate` *(`[cuda]` optional)* | `>=1.0` (locked `1.16.0`) | `Apache-2.0` *(unverified in local macOS venv; check upstream repo/PyPI)* | [github.com/huggingface/accelerate](https://github.com/huggingface/accelerate) |
 | `bitsandbytes` *(`[cuda]` optional)* | `>=0.48.1` (locked `0.51.0`) | `MIT` *(unverified in local macOS venv; check upstream repo/PyPI)* | [github.com/bitsandbytes-foundation/bitsandbytes](https://github.com/bitsandbytes-foundation/bitsandbytes) |
 | `transformers` *(CUDA git install)* | `@main` (Colab/Dockerfile) | `Apache-2.0` *(unverified live git HEAD; check upstream repo)* | [github.com/huggingface/transformers](https://github.com/huggingface/transformers) |

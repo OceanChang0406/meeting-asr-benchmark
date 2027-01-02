@@ -54,6 +54,7 @@ scripts/*
 !scripts/gpu_benchmark.py
 !scripts/prepare_aishell4.py
 !scripts/score.py
+!scripts/transcribe_meeting.py
 
 !src
 src/*
@@ -62,6 +63,13 @@ src/*
 src/alignment/*
 !src/alignment/__init__.py
 !src/alignment/aligner.py
+!src/app
+src/app/*
+!src/app/__init__.py
+!src/app/display.py
+!src/app/ingest.py
+!src/app/server.py
+!src/app/session.py
 !src/asr
 src/asr/*
 !src/asr/__init__.py
@@ -108,5 +116,6 @@ tests/*
 !tests/test_gpu_benchmark.py
 !tests/test_pipeline.py
 !tests/test_native_mlx.py
+!tests/test_p009c_app.py
 !tests/test_provenance.py
 !tests/test_refactor.py

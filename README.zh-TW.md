@@ -67,6 +67,7 @@ ASR/
 │       └── manifest.json           # 5 組公開 AISHELL-4 測試切片與 SHA-256 checksum
 ├── deploy/cuda/                    # Dockerfile, check_env.py (--require-cuda), Colab L4 Notebook, GPUTW 與 vLLM 腳本
 ├── src/
+│   ├── app/                        # 音訊匯入、顯示、校對與匯出
 │   ├── asr/                        # cohere_patch.py, cohere_mlx.py, cohere_guard.py, vibevoice_mlx.py, cohere_vllm.py, native_mlx.py
 │   ├── diarization/                # senko_runner.py, pyannote_runner.py
 │   ├── alignment/                  # aligner.py
@@ -74,6 +75,7 @@ ASR/
 │   ├── pipeline/                   # fast.py, hybrid.py
 │   └── eval/                       # metrics.py, attribution.py, baseline_audit.py, fusion.py, aishell4.py, provenance.py
 ├── scripts/
+│   ├── transcribe_meeting.py       # 本機會議逐字稿 CLI
 │   ├── benchmark.py                # 統一跨平台 CLI（支援 --config YAML 覆寫）
 │   ├── attribute_errors.py          # 依時間區間歸因編輯錯誤的診斷工具（僅輸出統計數字）
 │   ├── audit_m4_baseline.py        # 離線重評既有預測、比較 Guard 與診斷講者歸屬
@@ -82,7 +84,7 @@ ASR/
 │   ├── prepare_aishell4.py         # 可重現下載與切分 AISHELL-4 公開切片
 │   ├── build_gt_reviewer.py        # 單檔本機 HTML 音檔試聽／校對與 GT JSON 工具
 │   └── score.py                    # 批次計算 CER / cpCER / 區間交集 DER CLI
-└── tests/                          # 共 285 項離線單元與 Mock 測試（橫跨 12 個測試模組）
+└── tests/                          # 共 305 項離線單元與 Mock 測試（橫跨 13 個測試模組）
 ```
 
 ---
@@ -93,7 +95,7 @@ ASR/
 - **工具鏈**：Python `>=3.12,<3.13` 與 `uv`。
 - **Apple Silicon M4**：macOS `arm64`（`uv sync`）。
 - **Linux / NVIDIA CUDA**：`uv sync --extra cuda --no-dev`，另安裝 `transformers` main 分支與 `senko`（見 [`deploy/cuda/README.md`](./deploy/cuda/README.md)）；實機執行需 NVIDIA CUDA 驅動與模型下載網路。
-- **音訊與快取**：輸入須為 `16 kHz` 單聲道 `16-bit PCM WAV`。預設啟用離線快取（`HF_HUB_OFFLINE=1`），首次下載請加 `--allow-online`；若使用受限模型 `pyannote/speaker-diarization-community-1` 需先登入 `hf auth login`。可複製 `.env.example` 為 `.env` 自訂 `HF_HOME`。
+- **音訊與快取**：基準測試輸入須為 `16 kHz` 單聲道 `16-bit PCM WAV`。預設啟用離線快取（`HF_HUB_OFFLINE=1`），首次下載請加 `--allow-online`；若使用受限模型 `pyannote/speaker-diarization-community-1` 需先登入 `hf auth login`。可複製 `.env.example` 為 `.env` 自訂 `HF_HOME`。
 - 隨附的 M4 與 CUDA 設定預設離線。自訂 YAML 可覆寫預設，CLI 旗標優先。Colab 範例明確使用 `--allow-online`。
 
 ### 2. 執行全數離線單元測試（不需私有資料、GPU 或模型下載）
@@ -105,13 +107,25 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-預期結果：**285 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
+預期結果：**305 項單元測試**全數通過（`OK`）。無 ffmpeg 時會跳過兩項解碼測試。Linux 端匯入管線模組時不會匯入 `mlx`。
 
 已有 M4 預測 JSON 時，可用 [離線基準查核](docs/experiments.md#offline-m4-baseline-audit) 重評、比較重複防護開關前後的結果，並檢查總發言時間較短的講者是否被正確辨識。全程使用 CPU，無需載入模型。
 
 已有三份辨識稿時，可用[離線共識融合](docs/experiments.md#offline-consensus-fusion)比較文字變化。[彙總結果](docs/benchmarks.md#three-draft-fusion)也列出退步情形。
 
 已有會議逐字稿時，建議先檢查[講者歸屬](docs/benchmarks.md#speaker-comparison)，再比較融合前後的文字。[二次裁決](docs/benchmarks.md#second-pass-results)與 [TinyASR 提示](docs/benchmarks.md#tinyasr-on-apple-m4)目前僅有研究結果。
+
+### 本機會議校對
+
+`scripts/transcribe_meeting.py` 可重播已有 turns 的辨識 JSON。標準 16 kHz 單聲道 PCM16 WAV 可直接匯入，其他 WAV、M4A、MP3 需 ffmpeg。OpenCC s2tw 產生台灣繁體顯示稿，保留原稿。用瀏覽器開啟終端機列出的 127.0.0.1 網址，儲存後可匯出 TXT、Markdown、SRT 和 JSON。請將錄音與校對資料保存在倉庫外。
+
+```bash
+work="$HOME/meeting-review"
+.venv/bin/python scripts/transcribe_meeting.py run "$work/input.wav" --from-benchmark-json "$work/prediction.json" --out-dir "$work/session"
+.venv/bin/python scripts/transcribe_meeting.py review "$work/session/session.json"
+# 儲存後按 Ctrl+C 停止伺服器，再執行匯出。
+.venv/bin/python scripts/transcribe_meeting.py export "$work/session/session.json" --out-dir "$work/exports"
+```
 
 ### 3. 重現公開 `AISHELL-4` 流程、環境檢查與產生乾淨部署包
 

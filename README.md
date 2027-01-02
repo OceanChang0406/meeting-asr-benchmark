@@ -67,6 +67,7 @@ ASR/
 │       └── manifest.json           # 5 public AISHELL-4 test slices & SHA-256 checksums
 ├── deploy/cuda/                    # Dockerfile, check_env.py (--require-cuda), Colab L4 notebook, GPUTW & vLLM scripts
 ├── src/
+│   ├── app/                        # Audio import, display, review and export
 │   ├── asr/                        # cohere_patch.py, cohere_mlx.py, cohere_guard.py, vibevoice_mlx.py, cohere_vllm.py, native_mlx.py
 │   ├── diarization/                # senko_runner.py, pyannote_runner.py
 │   ├── alignment/                  # aligner.py
@@ -74,6 +75,7 @@ ASR/
 │   ├── pipeline/                   # fast.py, hybrid.py
 │   └── eval/                       # metrics.py, attribution.py, baseline_audit.py, fusion.py, aishell4.py, provenance.py
 ├── scripts/
+│   ├── transcribe_meeting.py       # Local meeting transcript CLI
 │   ├── benchmark.py                # Unified Apple M4 / CUDA / vLLM CLI + YAML overrides
 │   ├── attribute_errors.py          # Edit-path error attribution per time region (diagnostic, counts only)
 │   ├── audit_m4_baseline.py        # Offline rescoring, Guard comparisons and speaker diagnostics
@@ -82,7 +84,7 @@ ASR/
 │   ├── prepare_aishell4.py         # Reproducible AISHELL-4 downloader & slicer
 │   ├── build_gt_reviewer.py        # Standalone HTML audio review & Ground Truth exporter
 │   └── score.py                    # CER / cpCER / interval-intersection DER scorer
-└── tests/                          # 285 offline unit & mock tests across 12 modules
+└── tests/                          # 305 offline unit & mock tests across 13 modules
 ```
 
 ---
@@ -93,7 +95,7 @@ ASR/
 - **Toolchain**: Python `>=3.12,<3.13` and `uv`.
 - **Apple Silicon M4**: macOS `arm64` (`uv sync`).
 - **Linux / NVIDIA CUDA**: `uv sync --extra cuda --no-dev` plus Hugging Face `transformers` main branch and `senko` (see [`deploy/cuda/README.md`](./deploy/cuda/README.md)); live GPU execution requires NVIDIA CUDA drivers and network access for model downloads.
-- **Audio & Cache**: Inputs must be `16 kHz` mono `16-bit PCM WAV`. Offline cache mode (`HF_HUB_OFFLINE=1`) is enforced by default; pass `--allow-online` on first model download, and `hf auth login` for gated `pyannote/speaker-diarization-community-1`. Copy `.env.example` to `.env` if customizing `HF_HOME`.
+- **Audio & Cache**: Benchmark inputs must be `16 kHz` mono `16-bit PCM WAV`. Offline cache mode (`HF_HUB_OFFLINE=1`) is enforced by default; pass `--allow-online` on first model download, and `hf auth login` for gated `pyannote/speaker-diarization-community-1`. Copy `.env.example` to `.env` if customizing `HF_HOME`.
 - Both shipped presets default to offline model caches. Custom YAML can override the default. Explicit CLI flags take precedence. The Colab example passes `--allow-online`.
 
 ### 2. Run All Offline Unit Tests (No Private Data, GPU, or Model Downloads Required)
@@ -105,13 +107,25 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-Expected: **285 tests** pass (`OK`). All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
+Expected: **305 tests** pass (`OK`). Without ffmpeg, two decoder tests skip. All CLI/pipeline modules import cleanly on Linux without importing `mlx`.
 
 Already have M4 prediction JSON files? The [offline baseline audit](docs/experiments.md#offline-m4-baseline-audit) rescores them, compares Guard runs and checks attribution for speakers with little total speech using only the CPU.
 
 Compare three saved drafts with [offline consensus fusion](docs/experiments.md#offline-consensus-fusion). The [aggregate comparison](docs/benchmarks.md#three-draft-fusion) includes regressions.
 
 For saved meeting drafts, start with [speaker diagnostics](docs/benchmarks.md#speaker-comparison) and compare fusion against the original. [Second-pass judging](docs/benchmarks.md#second-pass-results) and [TinyASR prompting](docs/benchmarks.md#tinyasr-on-apple-m4) remain research results.
+
+### Local meeting review
+
+Replay a saved benchmark JSON with turns using `scripts/transcribe_meeting.py`. Mono 16 kHz PCM16 WAV needs no decoder. Other WAV files, M4A and MP3 require ffmpeg. OpenCC s2tw creates a Traditional Chinese display layer while preserving the original. Open the printed 127.0.0.1 URL and save edits before exporting TXT, Markdown, SRT and JSON. Keep recordings and sessions outside the repository.
+
+```bash
+work="$HOME/meeting-review"
+.venv/bin/python scripts/transcribe_meeting.py run "$work/input.wav" --from-benchmark-json "$work/prediction.json" --out-dir "$work/session"
+.venv/bin/python scripts/transcribe_meeting.py review "$work/session/session.json"
+# After saving, stop the server with Ctrl+C before exporting.
+.venv/bin/python scripts/transcribe_meeting.py export "$work/session/session.json" --out-dir "$work/exports"
+```
 
 ### 3. Reproduce Public `AISHELL-4` Pipeline & Check Environment
 
