@@ -17,7 +17,7 @@ This directory contains reproducible Docker, environment-check, Colab, and GPU s
 | `cohere-2b-pyannote` | `✅` (AISHELL-4, 2 slices) | Partial (`pyannote` supports CUDA; ASR is MLX) | ✅ | Pending |
 | `cohere-2b-vllm-senko` | — | ✅ (HTTP client + `start_vllm_cohere.sh`) | ✅ (Mock + Shell check) | Pending (RTX 3090 / vLLM) |
 | `vibevoice` (`VibeVoice 4-bit / BF16`) | `✅` (AISHELL-4, 2 slices) | Planned (P2) | — | Not started |
-| `hybrid-cohere-vibevoice` | `✅` (AISHELL-4, 2 slices; experimental) | Planned (P2; currently uses MLX loaders) | — | Not started |
+| `hybrid-cohere-vibevoice` | `✅` (AISHELL-4, 2 slices; experimental) | Deferred (P2; currently uses MLX loaders) | — | Not started |
 
 ## 2. Hardware & Software Compatibility Matrix
 
@@ -39,7 +39,7 @@ This directory contains reproducible Docker, environment-check, Colab, and GPU s
 2. **Cohere Transcribe 2 Nano CUDA** (`CohereLabs/cohere-transcribe-2.0-nano`)
    * Same Transformers API, lighter 450M footprint; CLI backend: `cohere-nano-cuda-senko`.
 3. **Senko CUDA (`CAM++`)** ([narcotic-sh/senko](https://github.com/narcotic-sh/senko))
-   * The Dockerfile installs base `senko` from Git and requests `Senko Diarizer(device="cuda")`. The separate Colab recipe uses `"senko[nvidia] @ git+https://github.com/narcotic-sh/senko.git"`. Do not add its CUDA 12 extra to the CUDA 13 image.
+   * The Dockerfile installs base `senko` from Git and requests `Senko Diarizer(device="cuda")`. The separate Colab recipe uses `"senko @ git+https://github.com/narcotic-sh/senko.git"`. Do not add its CUDA 12 extra to the CUDA 13 image.
 4. **pyannote `community-1` CUDA** (`pyannote/speaker-diarization-community-1`, `pyannote-audio>=4.0`)
    * Supports `device="cuda"` (`exclusive` mode) via `src/diarization/pyannote_runner.py`.
 5. **Cohere 2B `vLLM`** (`CohereLabs/cohere-transcribe-2.0-vllm`, Docker image `vllm/vllm-openai:cohere-asr-v2`)
@@ -48,7 +48,7 @@ This directory contains reproducible Docker, environment-check, Colab, and GPU s
    * CLI backend: `cohere-2b-vllm-senko --vllm-url http://127.0.0.1:8000` (client + launcher implemented + mock-verified; live server pending).
 6. **VibeVoice-ASR CUDA — Planned P2** (`microsoft/VibeVoice-ASR-HF` — [HF Model Card](https://huggingface.co/microsoft/VibeVoice-ASR-HF), `transformers>=5.3.0`)
    * **Not yet implemented in pipeline**: intended post-L4 Fast Mode baseline to evaluate native `torch.bfloat16` (target for 32 GB GPUs such as RTX 5090) and `bitsandbytes>=0.48.1` selective NF4 (quantizing LLM backbone layers while preserving acoustic/semantic convolutional encoders in `bfloat16`). Exact layer skip-list will be verified on real hardware first.
-7. **Hybrid CUDA Pipeline — Planned P2**
+7. **Hybrid CUDA Pipeline — Deferred P2**
    * Intended to combine Fast Path (`Cohere 2B CUDA/vLLM + Senko CUDA`) with pyannote overlap detection and VibeVoice CUDA local refinement after P2 VibeVoice CUDA validation.
 
 ### What the Colab Notebook Path Pins and What It Resolves at Run Time
@@ -57,7 +57,7 @@ The notebook installs with `pip` into the Colab runtime; it does not use `uv.loc
 
 | Item | Where it comes from | Kind |
 | --- | --- | --- |
-| Install order (Step 2) | `"transformers[torch,audio]"` from the `transformers` Git default branch, `"accelerate>=1.0"`, `"pyannote-audio>=4.0"`, `pyyaml`, `soundfile`; then `"senko[nvidia]"` from the `senko` Git default branch (the released `0.2.2` metadata requires `torch>=2.8,<3` and adds `cuml-cu12` on Linux) | Order fixed in the notebook; versions not pinned |
+| Install order (Step 2) | `"transformers[torch,audio]"` from the `transformers` Git default branch, `"accelerate>=1.0"`, `"pyannote-audio>=4.0"`, `pyyaml`, `soundfile`; then base Senko from Git without the CUDA 12 extra | Order fixed in the notebook; versions not pinned |
 | Python | The Colab runtime's interpreter (`python_version`) | Resolved at run time, recorded |
 | PyTorch and CUDA | The `torch` wheel pulled in by `transformers[torch]` and the CUDA runtime bundled with it (`packages.torch`, `cuda_version`) | Resolved at run time, recorded |
 | `transformers`, `senko` | Git commits at install time (`packages.*` version strings, `package_commits.*` from pip's `direct_url.json`, or `null` when unavailable, unreadable or missing a nonblank string ID, and the `name @ git+URL@commit` lines of `pip_freeze.txt`) | Resolved at run time, recorded |
@@ -66,11 +66,11 @@ The notebook installs with `pip` into the Colab runtime; it does not use `uv.loc
 | Model revision | Not pinned: `from_pretrained(model_id)` takes the model repository's default branch. When `model.config._commit_hash` is `None` (observed on L4 `transformers 5.28.0.dev0`), `transformers_revision()` resolves the local cache snapshot commit (`snapshot_download(..., local_files_only=True)`, validated as 40 hex chars) into `models` and `provenance.model_revisions` | Resolved at run time, recorded |
 | Senko weights | Shipped inside the `senko` package (`senko/models`, a TorchScript CAM++ and a pyannote segmentation checkpoint); no Hub download. `SENKO_MODEL_DIR` can point elsewhere | Fixed by the installed commit |
 | Model cache | `HF_HOME`, else `~/.cache/huggingface`. On Colab it is ephemeral and refilled on each new runtime; `check_env.py` records the path and the free disk space | Run time |
-| Benchmark settings | `configs/cuda_default.yaml`: clean transcripts, merged Senko segments, `mer_cos = 0.81`, Senko on `cuda`, `allow_online: true` | Fixed in the repository |
+| Benchmark settings | `configs/cuda_default.yaml`: clean transcripts, merged Senko segments, `mer_cos = 0.81`, Senko on `cuda`, `allow_online: false` | Notebook explicitly passes `--allow-online` |
 | Data | `scripts/prepare_aishell4.py` rebuilds the slices from `AISHELL/AISHELL-4`; `--verify-only` compares their SHA-256 digests, durations and pairing with the published `manifest.json`, and Colab Step 5 re-runs `verify_slices()` on completed slices before scoring or packing | Digests fixed in the repository |
 | GPU model | `check_env.py --require-gpu "NVIDIA L4"` compares the name PyTorch reports, case-insensitively | Confirmed on Colab L4 |
 
-**Measured P-003B environment.** The standard Step 2 install failed on `cuml-cu12`. The [six baseline groups](../../docs/experiments.md#p-003b-baseline) ran in a separate Python 3.12 environment with `senko[nvidia-windows]` on Linux and `pyannote-audio 3.4.0`. Both models used CUDA for ASR and Senko reported CUDA, with CPU paths for feature extraction and clustering. The notebook installation sequence above was not validated end to end by those measurements.
+**Measured P-003B environment.** The historical Step 2 install with the NVIDIA extra failed on `cuml-cu12`. The [six baseline groups](../../docs/experiments.md#p-003b-baseline) ran in a separate Python 3.12 environment with `senko[nvidia-windows]` on Linux and `pyannote-audio 3.4.0`. Both models used CUDA for ASR and Senko reported CUDA, with CPU paths for feature extraction and clustering. The notebook installation sequence above was not validated end to end by those measurements.
 
 P-006B measured each 25-minute configuration three times. Live multi-run `60m` latency variance, `vLLM` concurrency on RTX 3090, and `sm_120` execution on RTX 5090 remain to be exercised.
 
@@ -78,7 +78,7 @@ P-006B measured each 25-minute configuration three times. Live multi-run `60m` l
 
 ## 4. Quick Usage
 
-With `--config configs/cuda_default.yaml`, `allow_online: true` overrides the offline CLI default and clears `HF_HUB_OFFLINE=1`. Use `--no-allow-online` for offline runs. The wrapper creates the results directory before preflight for diagnostics and creates the model cache only after preflight succeeds.
+The shipped CUDA preset defaults to offline cache use. Pass `--allow-online` for downloads. The wrapper creates the results directory before preflight for diagnostics and creates the model cache only after preflight succeeds.
 
 ### Shell Environment Variables (`start_vllm_cohere.sh` & `run_gputw_benchmark.sh`)
 * `start_vllm_cohere.sh`: `REQUIRE_CUDA` (defaults to `1`; runs `deploy/cuda/check_env.py --require-cuda` **before** creating `HF_HOME`, touching containers, or launching `docker run`), `VLLM_ENV_CHECK_OUT` (defaults to `/tmp/vllm_env_check.json`), `PYTHON_BIN`, `VLLM_IMAGE`, `VLLM_MODEL`, `VLLM_SERVED_NAME`, `VLLM_CONTAINER_NAME`, `VLLM_PORT`, `VLLM_BIND_HOST` (defaults to `127.0.0.1`), `VLLM_GPU_MEM_UTIL`, `VLLM_MAX_NUM_SEQS`, `VLLM_MAX_BATCHED_TOKENS`, `VLLM_WAIT_TIMEOUT_SEC`, `VLLM_PROBE_HOST` (default `127.0.0.1`), `VLLM_WAIT_POLL_INTERVAL_SEC` (default `3` seconds), `HF_HOME` (defaults to `/vault/hf_cache`).
@@ -124,7 +124,7 @@ docker build -f deploy/cuda/Dockerfile \
 
 ### Run Automated GPUTW Suite with Persistent `/vault` Cache & Safe Auto-Shutdown
 
-This standalone example runs a full sweep and requests shutdown on exit. For P-006B/C, use the segmented runbook below only after authorization.
+This standalone example runs a full sweep and requests shutdown on exit. For segmented runs follow the runbook below.
 
 ```bash
 export HF_HOME=/vault/hf_cache
@@ -201,7 +201,7 @@ Record `null` / `unknown` whenever a digest, image ID, or directly evidenced wei
 
 ### Segmented Execution Runbook
 
-> **Status**: P-006B completed with [runtime deviations](../../docs/experiments.md#p-006b-runtime), including online access. The reference helper below still defaults to offline operation. P-006C (RTX 3090) remains **LOCKED**. Any further GPU execution requires explicit authorization.
+> **Status**: P-006B completed with [runtime deviations](../../docs/experiments.md#p-006b-runtime), including online access. The reference helper below still defaults to offline operation. The notebook covers six baseline groups. The ten-group regression uses the helper below.
 
 Set `OUT` to a writable results directory outside the checkout. Use the same directory when resuming and a fresh directory for a new experiment. The vLLM examples assume the default endpoint `http://127.0.0.1:8000` and served name `cohere`. For a custom server, pass matching `--vllm-url` and `--vllm-model` arguments in the vLLM calls.
 
@@ -210,7 +210,7 @@ Existing scores must match the GT filename, prediction filename and backend, wit
 Use this shared guarded runner for **all** `P-006B` and `P-006C` invocations. It checks `group_status()` (including `expected_config_for_argv()`, `expected_audio_sha256`, verifiable `expected_git_commit` / `expected_bundle_content_sha256`, `expected_runs`, `require_predictions`, and concurrency mode/level checks) **before** creating or writing into `$dir`: `"complete"` skips without rerunning, `"broken"` stops with non-zero exit without overwriting any file, and only `"absent"` executes the benchmark:
 
 ```bash
-# Reference only. Further runs require authorization. P-006C remains locked.
+# Reference procedure for the regression groups.
 run_guarded_group() {
   local dir="$1" backend="$2" audio_path="$3" runs_csv="$4" req_preds="$5" modes_csv="$6" levels_csv="$7"
   shift 7
@@ -430,9 +430,9 @@ Use `run_p006b_group` with the approved clean deploy bundle, verify `manifest.js
 | `medium_25m` | 2B ON (`46`), 2B ON (`16`) | `1 / 3` |
 | `long_60m_synthetic` *(stress_test_only)* | 2B ON (`16`), Nano ON (`16`), alternating order | `0 / 1` (extend to `3` if quota permits) |
 
-#### `P-006C` · GPUTW RTX 3090 Pre-Rental Contract & Runbook (**LOCKED** Until User Authorization)
+#### `P-006C` · GPUTW RTX 3090 Pre-Rental Contract & Runbook
 
-> **Status**: `P-006C` GPU execution is **LOCKED**. Only offline preparation and mock drills (`C-PRE`) are authorized. Do **not** rent instances, pull images, download weights, or run live `vLLM` / shutdown commands until explicit user approval.
+> **Validation scope** — Offline preparation and mock drills only. Hardware performance, image builds and automated shutdown remain unverified.
 
 ##### 1. Container & Service Launch (`C-PRE-01`)
 * **Docker-in-Docker status**: Unverified on GPUTW until live host check. Do **not** assume a rented container has a Docker daemon.

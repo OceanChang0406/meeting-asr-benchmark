@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
+import os
 import hashlib
 import json
 import math
@@ -99,11 +99,23 @@ def prediction(backend: str, raw: dict[str, Any], duration: float) -> dict[str, 
 def run_native(backend: str, audio: Path, duration: float, model: Path, python: Path) -> dict[str, Any]:
     if not model.is_dir() or not python.is_file():
         raise ValueError("Expected local model directory and Python executable")
-    proc = subprocess.run(
-        [str(python.absolute()), "-I", "-B", __file__, backend, str(model.resolve()), str(audio.resolve())],
-        stdout=subprocess.PIPE, check=True,
-    )
-    result = json.loads(proc.stdout)
+    if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Invalid audio duration")
+    timeout = max(600, math.ceil(duration * 3))
+    try:
+        proc = subprocess.run(
+            [str(python.absolute()), "-I", "-B", __file__, backend, str(model.resolve()), str(audio.resolve())],
+            stdout=subprocess.PIPE, check=True, timeout=timeout,
+        )
+        result = json.loads(proc.stdout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Native MLX worker timed out after {timeout} seconds") from None
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"Native MLX worker exited with status {exc.returncode}") from None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError("Invalid native MLX worker JSON") from None
+    if not isinstance(result, dict) or not isinstance(result.get("raw_output"), dict):
+        raise ValueError("Missing native MLX worker output")
     result.update(prediction(backend, result["raw_output"], duration))
     return result
 
@@ -156,6 +168,8 @@ def generate(backend: str, model: Path, audio: str) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    with contextlib.redirect_stdout(sys.stderr):
+    # Keep native library writes to fd 1 out of the JSON response.
+    with os.fdopen(os.dup(1), "w", encoding="utf-8") as response:
+        os.dup2(2, 1)
         payload = generate(sys.argv[1], Path(sys.argv[2]), sys.argv[3])
-    print(json.dumps(payload, allow_nan=False))
+        print(json.dumps(payload, allow_nan=False), file=response)

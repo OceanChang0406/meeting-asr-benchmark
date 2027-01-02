@@ -673,7 +673,7 @@ def _run_cli(argv: list[str], stack: _FakeCudaStack, *, vram, telemetry) -> bool
 def _group_argv(backend: str, audio: Path, gt: Path, out: Path) -> list[str]:
     """The benchmark command the notebook's Step 4 runs for one group, through the real CLI."""
     return [
-        "--config", str(REPO_ROOT / "configs/cuda_default.yaml"),
+        "--config", str(REPO_ROOT / "configs/cuda_default.yaml"), "--allow-online",
         "--backend", backend,
         "--audio", str(audio),
         "--gt", str(gt),
@@ -782,7 +782,7 @@ class TestL4PreflightOfflineRuns(unittest.TestCase):
                     argv, stack, vram=(3 * 1024**3, "torch_max_memory_allocated"), telemetry=_NO_SAMPLES
                 )
 
-                # cuda_default.yaml allows downloads, which is why the notebook commands carry no --allow-online.
+                # The notebook explicitly opts into online access.
                 self.assertTrue(online)
                 self.assertEqual(stack.asr_loads, [(repo, False)])
                 self.assertEqual(stack.senko_loads, ["cuda"])

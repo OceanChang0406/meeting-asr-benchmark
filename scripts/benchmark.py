@@ -206,7 +206,22 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, argpa
     known, _ = pre.parse_known_args(argv)
     yaml_defaults = load_yaml_defaults(known.config)
     parser = build_parser(pre_defaults=yaml_defaults)
+    # The shared M4 preset's clean mode applies only to the configurable backends.
+    if known.config and known.config.resolve() == (REPO_ROOT / "configs/m4_default.yaml").resolve():
+        parser.set_defaults(transcript_mode=None)
+        args = parser.parse_args(argv)
+        if args.transcript_mode is None:
+            args.transcript_mode = "verbatim" if args.backend in (MOSS, QWEN) else yaml_defaults.get("transcript_mode", "verbatim")
+        return args, parser
     return parser.parse_args(argv), parser
+
+
+def configure_cache_mode(allow_online: bool) -> None:
+    for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        if allow_online:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = "1"
 
 
 def add_cohere_guard_args(parser: argparse.ArgumentParser) -> None:
@@ -278,10 +293,7 @@ def main(argv: list[str] | None = None) -> None:
     if not args.overwrite and args.output.exists():
         parser.error(f"Output path already exists (pass --overwrite to replace): {args.output}")
 
-    if args.allow_online:
-        os.environ.pop("HF_HUB_OFFLINE", None)
-    else:
-        os.environ["HF_HUB_OFFLINE"] = "1"
+    configure_cache_mode(args.allow_online)
 
     with wave.open(str(args.audio), "rb") as audio:
         if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (16000, 1, 2):

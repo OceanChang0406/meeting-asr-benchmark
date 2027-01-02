@@ -1,6 +1,12 @@
-# Architecture Design (Milestone 4: Cross-Platform + CUDA Deployment)
+# Benchmark architecture
 
 [Back to README](../README.md) · [繁體中文版](../README.zh-TW.md)
+
+Use `scripts/benchmark.py` for a single prediction. The fast path assigns recognized words to diarization turns. Hybrid loads its own models and selectively replaces windows. Native MLX bypasses that alignment step. Qwen supplies text only and MOSS supplies speaker turns.
+
+`scripts/gpu_benchmark.py` reuses loaded models across warm runs except for Hybrid (`persistent_model_reuse=false`). Use this runner for CUDA device checks, bundle validation and chunk batching controls. Its group summary is for timing and resource analysis. Pass saved individual predictions to `scripts/score.py`. Predictions share the fields needed for scoring. Do not assume they include every raw diarization or provenance field of the single-run format. Preserve the group summary alongside them. Run configurations in separate processes because cache settings and alignment diagnostics are process-wide. Check free device memory for Senko before sharing a GPU with vLLM.
+
+Offline fusion and edit attribution use dynamic programming. Memory can grow with the product of the input lengths. Check on shorter inputs before attempting multi-hour comparisons.
 
 ## System Architecture
 

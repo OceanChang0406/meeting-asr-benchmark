@@ -31,6 +31,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from deploy.cuda.check_env import collect_env_report
 from scripts.benchmark import (
+    configure_cache_mode,
     add_cohere_guard_args,
     cohere_guard_effective_config,
     load_dotenv,
@@ -1495,10 +1496,7 @@ def main() -> None:
     args = parser.parse_args()
     cohere_guard = resolve_cohere_guard(args, parser)
 
-    if args.allow_online:
-        os.environ.pop("HF_HUB_OFFLINE", None)
-    else:
-        os.environ["HF_HUB_OFFLINE"] = "1"
+    configure_cache_mode(args.allow_online)
 
     if any(c <= 0 for c in args.concurrency):
         parser.error("--concurrency levels must be positive integers")

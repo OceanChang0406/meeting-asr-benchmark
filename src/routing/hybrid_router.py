@@ -291,7 +291,7 @@ def splice_hybrid_turns(
             cur_spk = spk
             cur_tokens = [str(w["text"])]
         elif spk == cur_spk and (turn_pause_split <= 0.0 or (w_start - cur_end) < turn_pause_split):
-            cur_end = w_end
+            cur_end = max(cur_end, w_end)
             cur_tokens.append(str(w["text"]))
         else:
             _flush()

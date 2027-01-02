@@ -10,6 +10,7 @@ dependencies = [
     "pyannote-audio>=4.0",
     "pyyaml>=6.0",
     "requests>=2.31",
+    "scipy",
     "senko==0.2.2; sys_platform == 'darwin'",
     "soundfile>=0.12",
 ]

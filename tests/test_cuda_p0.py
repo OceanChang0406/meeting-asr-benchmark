@@ -1057,9 +1057,10 @@ class TestCudaP0Fixes(unittest.TestCase):
         nb = json.loads((REPO_ROOT / "deploy/cuda/colab_l4_benchmark.ipynb").read_text(encoding="utf-8"))
         code_cells = ["".join(c.get("source", [])) for c in nb["cells"] if c.get("cell_type") == "code"]
         joined = "\n".join(code_cells)
+        self.assertNotIn("senko[nvidia]", joined)
         self.assertIn('"accelerate>=1.0"', joined)
         self.assertIn('"pyannote-audio>=4.0"', joined)
-        self.assertIn('"senko[nvidia] @ git+https://github.com/narcotic-sh/senko.git"', joined)
+        self.assertIn('"senko @ git+https://github.com/narcotic-sh/senko.git"', joined)
         self.assertIn("deploy/cuda/check_env.py --require-cuda --out /content/env_check.json", joined)
         self.assertLess(
             joined.index("deploy/cuda/check_env.py --require-cuda"),
@@ -1070,7 +1071,7 @@ class TestCudaP0Fixes(unittest.TestCase):
             joined.index("scripts/gpu_benchmark.py"),
         )
         cuda_readme = (REPO_ROOT / "deploy/cuda/README.md").read_text(encoding="utf-8")
-        self.assertIn('"senko[nvidia] @ git+https://github.com/narcotic-sh/senko.git"', cuda_readme)
+        self.assertIn('"senko @ git+https://github.com/narcotic-sh/senko.git"', cuda_readme)
 
         # Ensure no unquoted >= or <= appears inside any pip install command in deploy/
         import re
@@ -1351,7 +1352,7 @@ class TestColabNotebookOfflineFlow(unittest.TestCase):
                 first,
                 [
                     "python", "scripts/gpu_benchmark.py",
-                    "--config", "configs/cuda_default.yaml",
+                    "--config", "configs/cuda_default.yaml", "--allow-online",
                     "--backend", "cohere-nano-cuda-senko",
                     "--audio", "data/public/aishell4/audio/smoke_45s.wav",
                     "--gt", "data/public/aishell4/gt/smoke_45s_gt.json",
@@ -1642,7 +1643,7 @@ class TestColabNotebookOfflineFlow(unittest.TestCase):
         installs = [line for line in commands if line.startswith("pip install")]
         self.assertEqual(len(installs), 2)
         self.assertIn('"transformers[torch,audio] @ git+https://github.com/huggingface/transformers"', installs[0])
-        self.assertIn('"senko[nvidia] @ git+https://github.com/narcotic-sh/senko.git"', installs[1])
+        self.assertIn('"senko @ git+https://github.com/narcotic-sh/senko.git"', installs[1])
         self.assertEqual(len(commands), 5)
         self.assertEqual(commands[-2], "pip freeze > /content/pip_freeze.txt")  # what pip resolved, commit included
         self.assertEqual(

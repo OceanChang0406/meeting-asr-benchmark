@@ -450,6 +450,13 @@ class TestHybridRouting(unittest.TestCase):
         mapping, _ = map_local_speakers_to_global(local_turns, local_centroids, global_centroids, [])
         self.assertEqual(mapping, {"0": "SPEAKER_02", "1": "SPEAKER_01"})
 
+    def test_hybrid_nested_word_preserves_end_and_pause_boundary(self):
+        words = [dict(start=a, end=b, text="x", speaker="A")
+                 for a, b in [(0, 3), (1, 1.2), (3.1, 4), (6, 7)]]
+        turns = splice_hybrid_turns(words, [])
+        self.assertEqual([(t["start"], t["end"]) for t in turns], [(0, 4), (6, 7)])
+        self.assertEqual(splice_hybrid_turns(words[:2], [])[0]["end"], 3)
+
     def test_splice_hybrid_turns(self):
         fast_words = [
             {"start": 0.5, "end": 1.0, "speaker": "SPEAKER_01", "text": "前"},

@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import sys
+import subprocess
 import tempfile
 import unittest
 import wave
@@ -157,6 +158,38 @@ class NativeTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][:3], [str(python.absolute()), "-I", "-B"])
             self.assertTrue(run.call_args.kwargs["check"])
 
+    def test_native_worker_failure_modes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("src.asr.native_mlx.subprocess.run") as run:
+            root = Path(tmp)
+            for failure, message in [(subprocess.TimeoutExpired("worker", 600), "timed out"),
+                                     (subprocess.CalledProcessError(3, "worker"), "status 3")]:
+                run.side_effect = failure
+                with self.assertRaisesRegex(RuntimeError, message):
+                    run_native(MOSS, root / "a.wav", 30, root, Path(sys.executable))
+                self.assertEqual(run.call_args.kwargs["timeout"], 600)
+            run.side_effect = None
+            for data in (b"malformed", b"[]", b"{}", b'{"raw_output": null}'):
+                run.return_value.stdout = data
+                with self.assertRaises(ValueError):
+                    run_native(QWEN, root / "a.wav", 3600, root, Path(sys.executable))
+                self.assertEqual(run.call_args.kwargs["timeout"], 10800)
+
+    def test_presets_and_cache_overrides(self):
+        from scripts import benchmark
+        for backend, preset, mode in [(MOSS, "m4", "verbatim"), (QWEN, "m4", "verbatim"),
+                                      ("cohere-2b-senko", "m4", "clean"),
+                                      ("cohere-2b-cuda-senko", "cuda", "clean")]:
+            argv = [backend, "a.wav", "out.json", "--config", str(benchmark.REPO_ROOT / f"configs/{preset}_default.yaml")]
+            args, _ = benchmark.parse_args(argv)
+            self.assertEqual(args.transcript_mode, mode)
+            self.assertFalse(args.allow_online)
+            self.assertTrue(benchmark.parse_args(argv + ["--allow-online"])[0].allow_online)
+        with patch.dict(os.environ):
+            for online in (False, True):
+                benchmark.configure_cache_mode(online)
+                for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+                    self.assertEqual(os.environ.get(name), None if online else "1")
+
     def test_generation_contract(self):
         mx, session = MagicMock(), MagicMock()
         modules = {"mlx": MagicMock(core=mx), "mlx.core": mx, "mlx_qwen3_asr": MagicMock(Session=session)}
@@ -199,10 +232,10 @@ class NativeTests(unittest.TestCase):
                 wav.writeframes(bytes(32000))
             args = [QWEN, str(audio), str(output), "--model-dir", tmp, "--mlx-python", sys.executable]
             with self.assertRaises(SystemExit):
-                benchmark.main(args + ["--config", str(benchmark.REPO_ROOT / "configs/m4_default.yaml")])
+                benchmark.main(args + ["--transcript-mode", "clean"])
             run.assert_not_called()
             run.return_value = dict(processing_seconds=0.2, worker_rss_bytes=1234, settings={"dtype": "float16"})
-            benchmark.main(args)
+            benchmark.main(args + ["--config", str(benchmark.REPO_ROOT / "configs/m4_default.yaml")])
             self.assertEqual(json.loads(output.read_text())["peak_process_rss_bytes"], 1234)
             self.assertEqual(provenance.call_args.kwargs["device"], "mlx-metal")
             self.assertEqual(provenance.call_args.kwargs["effective_config"],

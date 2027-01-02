@@ -237,7 +237,7 @@ W/M counts warmups and measurements. Load is `model_load_seconds` once per group
 
 | Target / Suite | Verified | Not Yet Executed |
 |---|---|---|
-| Full offline unit & mock suite (12 modules) | **282/282 Pass** (repo root & `/tmp`) | — |
+| Full offline unit & mock suite (12 modules) | **285/285 Pass** (repo root & `/tmp`) | — |
 | Cohere repetition guard (`--cohere-guard`, opt-in) | **13 paired M4 runs** + **L4 `overlap_3m`, `short_4m`, `medium_25m`, `long_60m_synthetic`** | — |
 | `AISHELL-4` 5-slice checksums (`manifest.json`) | **10/10 SHA-256 Verified**; the L4 rebuild reproduced the published manifest for all five slices | — |
 | CUDA Transformers (`cohere-*-cuda-senko`) on **NVIDIA L4** | **5 AISHELL-4 slices verified on live L4** (`18` unguarded runs across 3 short slices + `--cohere-guard` & `micro-batch 16` runs through `60m`) plus [10 P-006B groups](#p-006b-l4-regression) | Multi-run warm stats on `60m`; GPUTW RTX 3090 / RTX 5090 hardware runs |
@@ -247,7 +247,7 @@ W/M counts warmups and measurements. Load is `model_load_seconds` once per group
 
 ## Public Benchmark Data Policy
 
-- Private or proprietary recordings, internal transcripts, and internal statistics are excluded from all commits in this repository.
+- Only approved anonymous aggregates may be published for private evaluations. Keep recordings, reference text, predictions, identifiers and per-record results private.
 - Synthetic `long_60m_synthetic` (`AISHELL-4`) is explicitly tagged `stress_test_only` and must not be aggregated with natural multi-speaker accuracy metrics.
 
 ## Native MLX validation
@@ -265,6 +265,8 @@ W/M counts warmups and measurements. Load is `model_load_seconds` once per group
 At 25 minutes, clipping one MOSS end by 10 ms changed strict DER from 6.1016% to 6.1009%. Historical tables remain frozen. Overlapping speech can change the order of words in flattened CER. These inputs do not establish performance on Taiwanese meetings or natural hour-long recordings.
 
 The 45 s Metal runs preceded the stricter output checks. CPU replay validated both saved Metal outputs and all ten archived outputs with the revised adapter. No new inference is counted for this validation.
+
+## Offline comparison studies
 
 ### Speaker comparison
 

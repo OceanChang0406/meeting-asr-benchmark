@@ -6,4 +6,4 @@ senko_device: cuda
 pyannote_device: cuda
 vllm_url: http://127.0.0.1:8000
 vllm_model: cohere
-allow_online: true
+allow_online: false

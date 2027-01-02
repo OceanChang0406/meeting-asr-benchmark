@@ -18,9 +18,12 @@ flowchart TD
     E -- "低重疊 / 未觸發" --> F["Fast Path 多語者逐字稿"]
     E -- "預算內且通過防呆" --> G["VibeVoice-ASR 4-bit MLX -> CAM++ 映射"]
     G --> H["Hybrid 逐字稿 + 採用率統計"]
-    F --> I["scripts/score.py & provenance.py"]
+    F --> I["scripts/score.py"]
     H --> I
+    A --> M["MOSS MLX"] --> I
+    A --> Q["Qwen3-ASR MLX · CER only"] --> I
 ```
+Cohere 重複防護需手動啟用。執行環境由 benchmark 記錄，評分讀取預測檔。
 
 ---
 
@@ -79,7 +82,7 @@ ASR/
 │   ├── prepare_aishell4.py         # 可重現下載與切分 AISHELL-4 公開切片
 │   ├── build_gt_reviewer.py        # 單檔本機 HTML 音檔試聽／校對與 GT JSON 工具
 │   └── score.py                    # 批次計算 CER / cpCER / 區間交集 DER CLI
-└── tests/                          # 共 282 項離線單元與 Mock 測試（橫跨 12 個測試模組）
+└── tests/                          # 共 285 項離線單元與 Mock 測試（橫跨 12 個測試模組）
 ```
 
 ---
@@ -91,7 +94,7 @@ ASR/
 - **Apple Silicon M4**：macOS `arm64`（`uv sync`）。
 - **Linux / NVIDIA CUDA**：`uv sync --extra cuda --no-dev`，另安裝 `transformers` main 分支與 `senko`（見 [`deploy/cuda/README.md`](./deploy/cuda/README.md)）；實機執行需 NVIDIA CUDA 驅動與模型下載網路。
 - **音訊與快取**：輸入須為 `16 kHz` 單聲道 `16-bit PCM WAV`。預設啟用離線快取（`HF_HUB_OFFLINE=1`），首次下載請加 `--allow-online`；若使用受限模型 `pyannote/speaker-diarization-community-1` 需先登入 `hf auth login`。可複製 `.env.example` 為 `.env` 自訂 `HF_HOME`。
-- 使用 `--config configs/cuda_default.yaml` 時，`allow_online: true` 會覆寫 CLI 離線預設並清除 `HF_HUB_OFFLINE=1`。正式離線執行請明確加上 `--no-allow-online`。
+- 隨附的 M4 與 CUDA 設定預設離線。自訂 YAML 可覆寫預設，CLI 旗標優先。Colab 範例明確使用 `--allow-online`。
 
 ### 2. 執行全數離線單元測試（不需私有資料、GPU 或模型下載）
 
@@ -102,7 +105,7 @@ root="$(git rev-parse --show-toplevel)"
 (cd /tmp && PYTHONPATH="$root" "$root/.venv/bin/python" -B -m unittest discover -s "$root/tests" -v)
 ```
 
-預期結果：**282 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
+預期結果：**285 項單元測試**全數通過（`OK`）。Linux 端匯入管線模組時不會匯入 `mlx`。
 
 已有 M4 預測 JSON 時，可用 [離線基準查核](docs/experiments.md#offline-m4-baseline-audit) 重評、比較重複防護開關前後的結果，並檢查總發言時間較短的講者是否被正確辨識。全程使用 CPU，無需載入模型。
 

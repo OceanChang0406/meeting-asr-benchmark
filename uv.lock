@@ -143,6 +143,7 @@ dependencies = [
     { name = "pyannote-audio" },
     { name = "pyyaml" },
     { name = "requests" },
+    { name = "scipy" },
     { name = "senko", marker = "sys_platform == 'darwin'" },
     { name = "soundfile" },
 ]
@@ -163,6 +164,7 @@ requires-dist = [
     { name = "pyannote-audio", specifier = ">=4.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "requests", specifier = ">=2.31" },
+    { name = "scipy" },
     { name = "senko", marker = "sys_platform == 'darwin'", specifier = "==0.2.2" },
     { name = "soundfile", specifier = ">=0.12" },
 ]
